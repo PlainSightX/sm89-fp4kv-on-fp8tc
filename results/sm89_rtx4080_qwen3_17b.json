@@ -1,0 +1,867 @@
+{
+  "decode_scaling_4k_to_128k": {
+    "gpu_name": "NVIDIA GeForce RTX 4080 Laptop GPU",
+    "total_vram_mib": 12281.5,
+    "num_layers": 28,
+    "num_q_heads": 16,
+    "num_kv_heads": 8,
+    "head_dim": 128,
+    "lengths": [
+      4096,
+      8192,
+      16384,
+      32768,
+      65536,
+      131072
+    ],
+    "modes": {
+      "bf16_sdpa": {
+        "4096": {
+          "status": "ok",
+          "kv_mib": 448.0,
+          "kv_gib": 0.438,
+          "bytes_per_token": 114688,
+          "median_28layer_ms": 1.78,
+          "mean_28layer_ms": 1.903,
+          "per_layer_us": 63.56,
+          "effective_hbm_gbps": 263.95
+        },
+        "8192": {
+          "status": "ok",
+          "kv_mib": 896.0,
+          "kv_gib": 0.875,
+          "bytes_per_token": 114688,
+          "median_28layer_ms": 2.963,
+          "mean_28layer_ms": 3.106,
+          "per_layer_us": 105.81,
+          "effective_hbm_gbps": 317.11
+        },
+        "16384": {
+          "status": "ok",
+          "kv_mib": 1792.0,
+          "kv_gib": 1.75,
+          "bytes_per_token": 114688,
+          "median_28layer_ms": 5.95,
+          "mean_28layer_ms": 5.995,
+          "per_layer_us": 212.5,
+          "effective_hbm_gbps": 315.81
+        },
+        "32768": {
+          "status": "ok",
+          "kv_mib": 3584.0,
+          "kv_gib": 3.5,
+          "bytes_per_token": 114688,
+          "median_28layer_ms": 10.292,
+          "mean_28layer_ms": 10.295,
+          "per_layer_us": 367.56,
+          "effective_hbm_gbps": 365.16
+        },
+        "65536": {
+          "status": "ok",
+          "kv_mib": 7168.0,
+          "kv_gib": 7.0,
+          "bytes_per_token": 114688,
+          "median_28layer_ms": 19.603,
+          "mean_28layer_ms": 19.526,
+          "per_layer_us": 700.1,
+          "effective_hbm_gbps": 383.43
+        },
+        "131072": {
+          "status": "ok",
+          "kv_mib": 14336.0,
+          "kv_gib": 14.0,
+          "bytes_per_token": 114688,
+          "median_28layer_ms": 288.516,
+          "mean_28layer_ms": 288.621,
+          "per_layer_us": 10304.13,
+          "effective_hbm_gbps": 52.1
+        }
+      },
+      "fp8_e4m3": {
+        "4096": {
+          "status": "ok",
+          "kv_mib": 231.0,
+          "kv_gib": 0.226,
+          "bytes_per_token": 59136.0,
+          "compression_vs_bf16": 1.94,
+          "fp4_pages_per_layer": 0,
+          "fp8_pages_per_layer": 256,
+          "median_28layer_ms": 2.043,
+          "mean_28layer_ms": 2.202,
+          "per_layer_us": 72.96,
+          "physical_hbm_gbps": 118.57,
+          "bf16_equiv_gbps": 229.95,
+          "speedup_vs_bf16": 0.87
+        },
+        "8192": {
+          "status": "ok",
+          "kv_mib": 462.0,
+          "kv_gib": 0.451,
+          "bytes_per_token": 59136.0,
+          "compression_vs_bf16": 1.94,
+          "fp4_pages_per_layer": 0,
+          "fp8_pages_per_layer": 512,
+          "median_28layer_ms": 4.027,
+          "mean_28layer_ms": 4.073,
+          "per_layer_us": 143.84,
+          "physical_hbm_gbps": 120.29,
+          "bf16_equiv_gbps": 233.28,
+          "speedup_vs_bf16": 0.74
+        },
+        "16384": {
+          "status": "ok",
+          "kv_mib": 924.0,
+          "kv_gib": 0.902,
+          "bytes_per_token": 59136.0,
+          "compression_vs_bf16": 1.94,
+          "fp4_pages_per_layer": 0,
+          "fp8_pages_per_layer": 1024,
+          "median_28layer_ms": 4.07,
+          "mean_28layer_ms": 4.242,
+          "per_layer_us": 145.37,
+          "physical_hbm_gbps": 238.03,
+          "bf16_equiv_gbps": 461.64,
+          "speedup_vs_bf16": 1.46
+        },
+        "32768": {
+          "status": "ok",
+          "kv_mib": 1848.0,
+          "kv_gib": 1.805,
+          "bytes_per_token": 59136.0,
+          "compression_vs_bf16": 1.94,
+          "fp4_pages_per_layer": 0,
+          "fp8_pages_per_layer": 2048,
+          "median_28layer_ms": 5.576,
+          "mean_28layer_ms": 5.837,
+          "per_layer_us": 199.13,
+          "physical_hbm_gbps": 347.54,
+          "bf16_equiv_gbps": 674.02,
+          "speedup_vs_bf16": 1.85
+        },
+        "65536": {
+          "status": "ok",
+          "kv_mib": 3696.0,
+          "kv_gib": 3.609,
+          "bytes_per_token": 59136.0,
+          "compression_vs_bf16": 1.94,
+          "fp4_pages_per_layer": 0,
+          "fp8_pages_per_layer": 4096,
+          "median_28layer_ms": 11.519,
+          "mean_28layer_ms": 11.57,
+          "per_layer_us": 411.38,
+          "physical_hbm_gbps": 336.46,
+          "bf16_equiv_gbps": 652.53,
+          "speedup_vs_bf16": 1.7
+        },
+        "131072": {
+          "status": "ok",
+          "kv_mib": 7392.0,
+          "kv_gib": 7.219,
+          "bytes_per_token": 59136.0,
+          "compression_vs_bf16": 1.94,
+          "fp4_pages_per_layer": 0,
+          "fp8_pages_per_layer": 8192,
+          "median_28layer_ms": 21.9,
+          "mean_28layer_ms": 21.893,
+          "per_layer_us": 782.15,
+          "physical_hbm_gbps": 353.93,
+          "bf16_equiv_gbps": 686.4,
+          "speedup_vs_bf16": 13.17
+        }
+      },
+      "naive_e2m1": {
+        "4096": {
+          "status": "ok",
+          "kv_mib": 126.44,
+          "kv_gib": 0.123,
+          "bytes_per_token": 32368.0,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 256,
+          "fp8_pages_per_layer": 0,
+          "median_28layer_ms": 2.132,
+          "mean_28layer_ms": 2.203,
+          "per_layer_us": 76.14,
+          "physical_hbm_gbps": 62.19,
+          "bf16_equiv_gbps": 220.34,
+          "speedup_vs_bf16": 0.83
+        },
+        "8192": {
+          "status": "ok",
+          "kv_mib": 252.88,
+          "kv_gib": 0.247,
+          "bytes_per_token": 32368.0,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 512,
+          "fp8_pages_per_layer": 0,
+          "median_28layer_ms": 3.956,
+          "mean_28layer_ms": 4.169,
+          "per_layer_us": 141.28,
+          "physical_hbm_gbps": 67.03,
+          "bf16_equiv_gbps": 237.51,
+          "speedup_vs_bf16": 0.75
+        },
+        "16384": {
+          "status": "ok",
+          "kv_mib": 505.75,
+          "kv_gib": 0.494,
+          "bytes_per_token": 32368.0,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 1024,
+          "fp8_pages_per_layer": 0,
+          "median_28layer_ms": 4.619,
+          "mean_28layer_ms": 4.626,
+          "per_layer_us": 164.97,
+          "physical_hbm_gbps": 114.81,
+          "bf16_equiv_gbps": 406.8,
+          "speedup_vs_bf16": 1.29
+        },
+        "32768": {
+          "status": "ok",
+          "kv_mib": 1011.5,
+          "kv_gib": 0.988,
+          "bytes_per_token": 32368.0,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 2048,
+          "fp8_pages_per_layer": 0,
+          "median_28layer_ms": 5.182,
+          "mean_28layer_ms": 5.22,
+          "per_layer_us": 185.08,
+          "physical_hbm_gbps": 204.67,
+          "bf16_equiv_gbps": 725.21,
+          "speedup_vs_bf16": 1.99
+        },
+        "65536": {
+          "status": "ok",
+          "kv_mib": 2023.0,
+          "kv_gib": 1.976,
+          "bytes_per_token": 32368.0,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 4096,
+          "fp8_pages_per_layer": 0,
+          "median_28layer_ms": 9.998,
+          "mean_28layer_ms": 10.171,
+          "per_layer_us": 357.07,
+          "physical_hbm_gbps": 212.17,
+          "bf16_equiv_gbps": 751.77,
+          "speedup_vs_bf16": 1.96
+        },
+        "131072": {
+          "status": "ok",
+          "kv_mib": 4046.0,
+          "kv_gib": 3.951,
+          "bytes_per_token": 32368.0,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 8192,
+          "fp8_pages_per_layer": 0,
+          "median_28layer_ms": 19.686,
+          "mean_28layer_ms": 19.705,
+          "per_layer_us": 703.09,
+          "physical_hbm_gbps": 215.51,
+          "bf16_equiv_gbps": 763.59,
+          "speedup_vs_bf16": 14.66
+        }
+      },
+      "dovetail_sm89": {
+        "4096": {
+          "status": "ok",
+          "kv_mib": 128.07,
+          "kv_gib": 0.125,
+          "bytes_per_token": 32786.2,
+          "compression_vs_bf16": 3.5,
+          "fp4_pages_per_layer": 252,
+          "fp8_pages_per_layer": 4,
+          "median_28layer_ms": 2.355,
+          "mean_28layer_ms": 2.368,
+          "per_layer_us": 84.11,
+          "physical_hbm_gbps": 57.02,
+          "bf16_equiv_gbps": 199.47,
+          "speedup_vs_bf16": 0.76
+        },
+        "8192": {
+          "status": "ok",
+          "kv_mib": 254.51,
+          "kv_gib": 0.249,
+          "bytes_per_token": 32577.1,
+          "compression_vs_bf16": 3.52,
+          "fp4_pages_per_layer": 508,
+          "fp8_pages_per_layer": 4,
+          "median_28layer_ms": 4.18,
+          "mean_28layer_ms": 4.246,
+          "per_layer_us": 149.28,
+          "physical_hbm_gbps": 63.85,
+          "bf16_equiv_gbps": 224.78,
+          "speedup_vs_bf16": 0.71
+        },
+        "16384": {
+          "status": "ok",
+          "kv_mib": 507.38,
+          "kv_gib": 0.495,
+          "bytes_per_token": 32472.6,
+          "compression_vs_bf16": 3.53,
+          "fp4_pages_per_layer": 1020,
+          "fp8_pages_per_layer": 4,
+          "median_28layer_ms": 4.55,
+          "mean_28layer_ms": 4.597,
+          "per_layer_us": 162.48,
+          "physical_hbm_gbps": 116.94,
+          "bf16_equiv_gbps": 413.02,
+          "speedup_vs_bf16": 1.31
+        },
+        "32768": {
+          "status": "ok",
+          "kv_mib": 1013.13,
+          "kv_gib": 0.989,
+          "bytes_per_token": 32420.3,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 2044,
+          "fp8_pages_per_layer": 4,
+          "median_28layer_ms": 5.286,
+          "mean_28layer_ms": 5.277,
+          "per_layer_us": 188.78,
+          "physical_hbm_gbps": 200.98,
+          "bf16_equiv_gbps": 710.97,
+          "speedup_vs_bf16": 1.95
+        },
+        "65536": {
+          "status": "ok",
+          "kv_mib": 2024.63,
+          "kv_gib": 1.977,
+          "bytes_per_token": 32394.1,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 4092,
+          "fp8_pages_per_layer": 4,
+          "median_28layer_ms": 9.498,
+          "mean_28layer_ms": 9.893,
+          "per_layer_us": 339.21,
+          "physical_hbm_gbps": 223.52,
+          "bf16_equiv_gbps": 791.36,
+          "speedup_vs_bf16": 2.06
+        },
+        "131072": {
+          "status": "ok",
+          "kv_mib": 4047.63,
+          "kv_gib": 3.953,
+          "bytes_per_token": 32381.1,
+          "compression_vs_bf16": 3.54,
+          "fp4_pages_per_layer": 8188,
+          "fp8_pages_per_layer": 4,
+          "median_28layer_ms": 19.804,
+          "mean_28layer_ms": 19.787,
+          "per_layer_us": 707.29,
+          "physical_hbm_gbps": 214.31,
+          "bf16_equiv_gbps": 759.05,
+          "speedup_vs_bf16": 14.57
+        }
+      }
+    }
+  },
+  "pd_wire_transfer": {
+    "lengths": [
+      4096,
+      16384,
+      32768
+    ],
+    "modes": {
+      "bf16_raw": {
+        "4096": {
+          "wire_mib": 448.0,
+          "pcie_d2h_h2d_median_ms": 71.02,
+          "loopback_tcp_e2e_median_ms": 2347.67
+        },
+        "16384": {
+          "wire_mib": 1792.0,
+          "pcie_d2h_h2d_median_ms": 283.76,
+          "loopback_tcp_e2e_median_ms": 8901.33
+        },
+        "32768": {
+          "wire_mib": 3584.0,
+          "pcie_d2h_h2d_median_ms": 567.34,
+          "loopback_tcp_e2e_median_ms": 17879.71
+        }
+      },
+      "fp8_e4m3": {
+        "4096": {
+          "wire_mib": 231.0,
+          "wire_reduction_vs_bf16": 1.94,
+          "pcie_pack_d2h_h2d_unpack_median_ms": 44.59,
+          "pcie_speedup_vs_bf16": 1.59,
+          "loopback_tcp_e2e_median_ms": 1098.46,
+          "tcp_speedup_vs_bf16": 2.14,
+          "consumer_decode_bitwise_equal": true
+        },
+        "16384": {
+          "wire_mib": 924.0,
+          "wire_reduction_vs_bf16": 1.94,
+          "pcie_pack_d2h_h2d_unpack_median_ms": 165.1,
+          "pcie_speedup_vs_bf16": 1.72,
+          "loopback_tcp_e2e_median_ms": 4328.45,
+          "tcp_speedup_vs_bf16": 2.06,
+          "consumer_decode_bitwise_equal": true
+        },
+        "32768": {
+          "wire_mib": 1848.0,
+          "wire_reduction_vs_bf16": 1.94,
+          "pcie_pack_d2h_h2d_unpack_median_ms": 324.91,
+          "pcie_speedup_vs_bf16": 1.75,
+          "loopback_tcp_e2e_median_ms": 8735.4,
+          "tcp_speedup_vs_bf16": 2.05,
+          "consumer_decode_bitwise_equal": true
+        }
+      },
+      "dovetail_sm89": {
+        "4096": {
+          "wire_mib": 128.07,
+          "wire_reduction_vs_bf16": 3.5,
+          "pcie_pack_d2h_h2d_unpack_median_ms": 26.74,
+          "pcie_speedup_vs_bf16": 2.66,
+          "loopback_tcp_e2e_median_ms": 639.22,
+          "tcp_speedup_vs_bf16": 3.67,
+          "consumer_decode_bitwise_equal": true
+        },
+        "16384": {
+          "wire_mib": 507.38,
+          "wire_reduction_vs_bf16": 3.53,
+          "pcie_pack_d2h_h2d_unpack_median_ms": 95.94,
+          "pcie_speedup_vs_bf16": 2.96,
+          "loopback_tcp_e2e_median_ms": 2595.87,
+          "tcp_speedup_vs_bf16": 3.43,
+          "consumer_decode_bitwise_equal": true
+        },
+        "32768": {
+          "wire_mib": 1013.13,
+          "wire_reduction_vs_bf16": 3.54,
+          "pcie_pack_d2h_h2d_unpack_median_ms": 185.6,
+          "pcie_speedup_vs_bf16": 3.06,
+          "loopback_tcp_e2e_median_ms": 4701.68,
+          "tcp_speedup_vs_bf16": 3.8,
+          "consumer_decode_bitwise_equal": true
+        }
+      }
+    }
+  },
+  "qwen3_end_to_end_quality": {
+    "model_architecture": "Qwen3ForCausalLM",
+    "num_layers": 28,
+    "num_q_heads": 16,
+    "num_kv_heads": 8,
+    "continuation_tokens": 48,
+    "teacher_forced_kl_and_ppl": {
+      "2048": {
+        "bf16_reference": {
+          "continuation_ppl": 1.376,
+          "continuation_nll": 0.31918
+        },
+        "fp8_e4m3": {
+          "mean_kl_nats": 0.005458,
+          "p95_kl_nats": 0.024807,
+          "top1_agreement": 0.9583,
+          "continuation_ppl": 1.3839,
+          "delta_ppl": 0.0079,
+          "kv_mib": 118.21
+        },
+        "naive_e2m1": {
+          "mean_kl_nats": 0.204397,
+          "p95_kl_nats": 1.56995,
+          "top1_agreement": 0.8958,
+          "continuation_ppl": 1.7849,
+          "delta_ppl": 0.4089,
+          "kv_mib": 64.7
+        },
+        "h32_e2m1": {
+          "mean_kl_nats": 0.066929,
+          "p95_kl_nats": 0.454524,
+          "top1_agreement": 0.9167,
+          "continuation_ppl": 1.5231,
+          "delta_ppl": 0.1471,
+          "kv_mib": 64.7
+        },
+        "dovetail_sm89": {
+          "mean_kl_nats": 0.010997,
+          "p95_kl_nats": 0.038002,
+          "top1_agreement": 0.9792,
+          "continuation_ppl": 1.4729,
+          "delta_ppl": 0.0969,
+          "kv_mib": 66.33
+        }
+      },
+      "4096": {
+        "bf16_reference": {
+          "continuation_ppl": 13.9065,
+          "continuation_nll": 2.63235
+        },
+        "fp8_e4m3": {
+          "mean_kl_nats": 0.003426,
+          "p95_kl_nats": 0.014645,
+          "top1_agreement": 1.0,
+          "continuation_ppl": 14.226,
+          "delta_ppl": 0.3195,
+          "kv_mib": 233.71
+        },
+        "naive_e2m1": {
+          "mean_kl_nats": 0.04428,
+          "p95_kl_nats": 0.162724,
+          "top1_agreement": 0.9792,
+          "continuation_ppl": 16.3408,
+          "delta_ppl": 2.4343,
+          "kv_mib": 127.92
+        },
+        "h32_e2m1": {
+          "mean_kl_nats": 0.063946,
+          "p95_kl_nats": 0.306709,
+          "top1_agreement": 0.9375,
+          "continuation_ppl": 18.0497,
+          "delta_ppl": 4.1433,
+          "kv_mib": 127.92
+        },
+        "dovetail_sm89": {
+          "mean_kl_nats": 0.005807,
+          "p95_kl_nats": 0.01787,
+          "top1_agreement": 1.0,
+          "continuation_ppl": 14.1167,
+          "delta_ppl": 0.2102,
+          "kv_mib": 129.55
+        }
+      },
+      "8192": {
+        "bf16_reference": {
+          "continuation_ppl": 1.4339,
+          "continuation_nll": 0.36043
+        },
+        "fp8_e4m3": {
+          "mean_kl_nats": 0.02103,
+          "p95_kl_nats": 0.064078,
+          "top1_agreement": 0.9792,
+          "continuation_ppl": 1.6045,
+          "delta_ppl": 0.1706,
+          "kv_mib": 464.71
+        },
+        "naive_e2m1": {
+          "mean_kl_nats": 0.086286,
+          "p95_kl_nats": 0.303202,
+          "top1_agreement": 0.9167,
+          "continuation_ppl": 1.7595,
+          "delta_ppl": 0.3256,
+          "kv_mib": 254.36
+        },
+        "h32_e2m1": {
+          "mean_kl_nats": 0.050531,
+          "p95_kl_nats": 0.303908,
+          "top1_agreement": 0.9375,
+          "continuation_ppl": 1.7045,
+          "delta_ppl": 0.2705,
+          "kv_mib": 254.36
+        },
+        "dovetail_sm89": {
+          "mean_kl_nats": 0.032271,
+          "p95_kl_nats": 0.072709,
+          "top1_agreement": 0.9583,
+          "continuation_ppl": 1.4983,
+          "delta_ppl": 0.0643,
+          "kv_mib": 255.99
+        }
+      }
+    },
+    "needle_passkey_retrieval": {
+      "4096": {
+        "bf16_reference": {
+          "exact_hits": 5,
+          "total": 5,
+          "accuracy": 1.0,
+          "trials": [
+            {
+              "depth": 0.1,
+              "expected": "839417",
+              "output": "839417.\n\nThe answer is \\boxed{8",
+              "hit": true
+            },
+            {
+              "depth": 0.3,
+              "expected": "514926",
+              "output": "514926.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.5,
+              "expected": "760283",
+              "output": "760283.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.7,
+              "expected": "392851",
+              "output": "392851.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.9,
+              "expected": "648195",
+              "output": "648195.\nYou are a helpful assist",
+              "hit": true
+            }
+          ]
+        },
+        "fp8_e4m3": {
+          "exact_hits": 5,
+          "total": 5,
+          "accuracy": 1.0,
+          "trials": [
+            {
+              "depth": 0.1,
+              "expected": "839417",
+              "output": "839417.\n\nThe answer is \\boxed{8",
+              "hit": true
+            },
+            {
+              "depth": 0.3,
+              "expected": "514926",
+              "output": "514926.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.5,
+              "expected": "760283",
+              "output": "760283.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.7,
+              "expected": "392851",
+              "output": "392851.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.9,
+              "expected": "648195",
+              "output": "648195.\nYou are a helpful assist",
+              "hit": true
+            }
+          ]
+        },
+        "naive_e2m1": {
+          "exact_hits": 5,
+          "total": 5,
+          "accuracy": 1.0,
+          "trials": [
+            {
+              "depth": 0.1,
+              "expected": "839417",
+              "output": "839417.\nYou are a AI assistant, ",
+              "hit": true
+            },
+            {
+              "depth": 0.3,
+              "expected": "514926",
+              "output": "514926.\nYou are given a Python m",
+              "hit": true
+            },
+            {
+              "depth": 0.5,
+              "expected": "760283",
+              "output": "760283.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.7,
+              "expected": "392851",
+              "output": "392851.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.9,
+              "expected": "648195",
+              "output": "648195.\nYou are a helpful assist",
+              "hit": true
+            }
+          ]
+        },
+        "dovetail_sm89": {
+          "exact_hits": 5,
+          "total": 5,
+          "accuracy": 1.0,
+          "trials": [
+            {
+              "depth": 0.1,
+              "expected": "839417",
+              "output": "839417.\n\nThe answer is \\boxed{8",
+              "hit": true
+            },
+            {
+              "depth": 0.3,
+              "expected": "514926",
+              "output": "514926.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.5,
+              "expected": "760283",
+              "output": "760283.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.7,
+              "expected": "392851",
+              "output": "392851.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.9,
+              "expected": "648195",
+              "output": "648195.\nYou are a helpful assist",
+              "hit": true
+            }
+          ]
+        }
+      },
+      "16384": {
+        "bf16_reference": {
+          "exact_hits": 5,
+          "total": 5,
+          "accuracy": 1.0,
+          "trials": [
+            {
+              "depth": 0.1,
+              "expected": "839417",
+              "output": "839417.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.3,
+              "expected": "514926",
+              "output": "514926.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.5,
+              "expected": "760283",
+              "output": "760283.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.7,
+              "expected": "392851",
+              "output": "392851.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.9,
+              "expected": "648195",
+              "output": "648195.\n\nThe code provided is a ",
+              "hit": true
+            }
+          ]
+        },
+        "fp8_e4m3": {
+          "exact_hits": 5,
+          "total": 5,
+          "accuracy": 1.0,
+          "trials": [
+            {
+              "depth": 0.1,
+              "expected": "839417",
+              "output": "839417.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.3,
+              "expected": "514926",
+              "output": "514926.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.5,
+              "expected": "760283",
+              "output": "760283.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.7,
+              "expected": "392851",
+              "output": "392851.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.9,
+              "expected": "648195",
+              "output": "648195.\n\nThe code provided is a ",
+              "hit": true
+            }
+          ]
+        },
+        "naive_e2m1": {
+          "exact_hits": 5,
+          "total": 5,
+          "accuracy": 1.0,
+          "trials": [
+            {
+              "depth": 0.1,
+              "expected": "839417",
+              "output": "839417.\nYou are a helpful AI ass",
+              "hit": true
+            },
+            {
+              "depth": 0.3,
+              "expected": "514926",
+              "output": "514926.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.5,
+              "expected": "760283",
+              "output": "760283.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.7,
+              "expected": "392851",
+              "output": "392851.\n</module>\nThe 6-digit",
+              "hit": true
+            },
+            {
+              "depth": 0.9,
+              "expected": "648195",
+              "output": "648195.\n\nThe CRITICAL VAULT RECO",
+              "hit": true
+            }
+          ]
+        },
+        "dovetail_sm89": {
+          "exact_hits": 5,
+          "total": 5,
+          "accuracy": 1.0,
+          "trials": [
+            {
+              "depth": 0.1,
+              "expected": "839417",
+              "output": "839417.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.3,
+              "expected": "514926",
+              "output": "514926.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.5,
+              "expected": "760283",
+              "output": "760283.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.7,
+              "expected": "392851",
+              "output": "392851.\nYou are a helpful assist",
+              "hit": true
+            },
+            {
+              "depth": 0.9,
+              "expected": "648195",
+              "output": "648195.\n\nThe code provided is a ",
+              "hit": true
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sm89-fp4kv-on-fp8tc"
+version = "0.1.0"
+description = "Fused Hadamard-rotated E2M1 FP4 KV cache with Allotrope mixed-precision VPT and PRMT register unpack on Ada SM89 FP8 Tensor Cores"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "torch>=2.4",
+    "transformers>=4.51",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+sm89-fp4kv-bench = "sm89_fp4kv.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
