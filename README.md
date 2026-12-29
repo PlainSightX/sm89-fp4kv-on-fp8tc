@@ -4,7 +4,7 @@
 
 Widely deployed inference GPUs such as NVIDIA L20, L40S, RTX 4090/4080 (`Ada SM89`) and H20/H100 (`Hopper SM90`) ship with native FP8 Tensor Cores, not Blackwell hardware FP4 Tensor Cores. This repository implements **Allotrope-SM89**, a 4-bit (`E2M1`) mixed-precision paged KV cache engine and pluggable `vLLM V1` (`0.11+`) `AttentionBackend` that unpacks 4-bit KV pages in registers directly into 100% full-`K=32` `SM89` FP8 Tensor-Core `mma.sync` instructions, shrinking KV page footprint by `3.54x` vs. BF16 (`1.83x` vs. FP8) while reaching `350.3 GB/s` physical GDDR6 bandwidth (`1,240.7 GB/s` BF16-equivalent) on an `RTX 4080 Laptop 12 GiB` GPU.
 
-The kernel and memory architecture build on two December 2026 serving designs—[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) for outlier-smoothed `FP4 -> FP8` Tensor-Core execution and [Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) for unpadded dual-tier slab pools with live GPU `FP8 -> FP4` page demotion—extended here with 4-warp `cp.async` double buffering, zero-division `E4M3` micro-scale ratio LUTs, race-free page-grouped KV writers, `batch >= 1` 28-layer `torch.cuda.CUDAGraph` capture, and `vLLM V1` block allocator integration.
+The kernel and memory architecture build on two December 2026 serving designs—[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) for outlier-smoothed `FP4 -> FP8` Tensor-Core execution and [Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) for unpadded dual-tier slab pools with live GPU `FP8 -> FP4` page demotion—extended here with 4-warp `cp.async` double buffering, zero-division `E4M3` micro-scale ratio LUTs, race-free page-grouped KV writers, `batch >= 1` 28-layer `torch.cuda.CUDAGraph` capture, `vLLM V1` block allocator integration, and **Phase 2 cross-tier host-pinned compressed page swapping + mathematically lossless self-speculative BF16 verification across PCIe**.
 
 ![28-layer paged decode latency and full-K32 Tensor-Core effective bandwidth on RTX 4080 SM89](assets/sm89_decode_scaling.svg)
 
@@ -99,6 +99,20 @@ Measured using GPU scatter/gather page packing (`sm89_pd_pack_pages` / `sm89_pd_
 | `16,384` | `1,792.0 MiB` (`283.52 ms`) | `507.4 MiB` (`3.53x`) | `5.98 ms` (`89.0`) / `8.05 ms` (`66.1`) | `46.7 GB/s` / `47.1 GB/s` | `95.58 ms` (`2.97x` vs. BF16, bitwise exact) |
 | `32,768` | `3,584.0 MiB` (`566.81 ms`) | `1,013.1 MiB` (`3.54x`) | `9.76 ms` (`108.8`) / `13.75 ms` (`77.3`) | `46.6 GB/s` / `47.2 GB/s` | `185.47 ms` (`3.06x` vs. BF16, bitwise exact) |
 
+### 6. Phase 2: Cross-Tier Host-Pinned Swap Pool & Lossless Self-Speculative BF16 Verification (`16K`–`64K`)
+
+`src/sm89_fp4kv/cross_tier.py` extends `Allotrope-SM89` across the GPU–CPU PCIe boundary with two production primitives guarded by live `/proc/meminfo` (`MemAvailable`) dynamic pinned-memory watermarks:
+1. **`AsyncCompressedPageSwapPool`**: Dual-stream (`d2h_stream` / `h2d_stream`) event-fenced host-pinned DRAM tier for `3.54x` compressed pages, recording a compute-stream fence event + `record_stream` lifetime lock after `sm89_pd_pack_pages` so asynchronous D2H eviction never races active GPU packing or allocator recycling.
+2. **`DoubleBufferedHostKVVerifier` + `AdaptiveGammaController`**: Uses the in-VRAM `Allotrope-SM89` 4-bit Tensor-Core cache as a zero-extra-weight self-drafter ($\gamma$ steps) and verifies $Q = \gamma + 1$ tokens in a single double-buffered layer-pipelined pass over exact host-pinned BF16 KV (`13.12–13.28 GB/s` physical PCIe Gen4), turning lossy 4-bit in-VRAM KV into **100% target-verified lossless BF16 output** while beating both fair async double-buffered pinned BF16 and lossy async pinned FP8 streaming (`64` decoded tokens/run, `64K` evaluated with official Qwen3 `YaRN factor = 2.0`; raw metrics in [`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json)):
+
+| Context (Offloaded BF16 KV) | Fair Async Pinned BF16 $Q=1$ | Fair Async Pinned FP8 $Q=1$ (Lossy) | Workload & Draft Horizon $\gamma$ | Mean Accepted $\mathbb{E}[\tau]$ | Lossless Spec Latency (`ms/tok`) | Speedup vs. Fair BF16 / vs. Lossy FP8 | Peak GPU VRAM |
+|---|---:|---:|---|---:|---:|---:|---:|
+| **`16,384`** (`1,792 MiB`) | `143.24 ms` (`13.12 GB/s`) | `73.50 ms` (`25.58 GB/s` eq) | Code ($\gamma=4$)<br>Hex Multi-Needle ($\gamma=16$)<br>Carry CoT ($\gamma=16$) | `4.27`<br>`12.80`<br>`12.80` | **`59.80 ms`**<br>**`41.97 ms`**<br>**`42.13 ms`** | **`2.40x`** / **`1.23x`**<br>**`3.41x`** / **`1.75x`**<br>**`3.40x`** / **`1.75x`** | `3,965.5 MiB` |
+| **`32,768`** (`3,584 MiB`) | `284.07 ms` (`13.23 GB/s`) | `144.70 ms` (`25.98 GB/s` eq) | Code ($\gamma=16$)<br>Hex Multi-Needle ($\gamma=16$)<br>Carry CoT ($\gamma=16$) | `15.75`<br>`12.80`<br>`12.80` | **`53.92 ms`**<br>**`58.13 ms`**<br>**`55.88 ms`** | **`5.27x`** / **`2.68x`**<br>**`4.89x`** / **`2.49x`**<br>**`5.08x`** / **`2.59x`** | `4,582.6 MiB` |
+| **`65,536`** (`7,168 MiB`, YaRN) | `566.04 ms` (`13.28 GB/s`) | `287.42 ms` (`26.15 GB/s` eq) | Code ($\gamma=4$ vs. fixed $\gamma=16$)<br>Hex Multi-Needle ($\gamma=12$)<br>Carry CoT ($\gamma=12$) | `2.56` (`2.91`)<br>`6.40`<br>`9.14` | **`282.28 ms`** (`380.89 ms`)<br>**`159.76 ms`**<br>**`110.27 ms`** | **`2.00x`** / **`1.02x`** (`0.76x` at $\gamma=16$)<br>**`3.54x`** / **`1.80x`**<br>**`5.13x`** / **`2.61x`** | `5,850.3 MiB`<br>*(vs. `10,976 MiB` in-VRAM BF16)* |
+
+- **Exact cross-$\gamma$ consistency & over-drafting boundary**: Across all 9 `(length, workload)` pairs, $\gamma \in \{4, 8, 12, 16\}$ produce `100%` identical greedy token trajectories (`cross_gamma_100pct_identical = true`). On `64K` `YaRN`-extrapolated open-ended code continuation where $\mathbb{E}[\tau]$ drops to `2.56–2.91`, fixing $\gamma = 16$ wastes `12` in-VRAM draft steps per round (`380.89 ms/tok`, `0.76x` vs. lossy FP8), whereas `AdaptiveGammaController` throttles down to $\gamma = 4$ (`282.28 ms/tok`, `2.00x` vs. fair BF16 and `1.02x` vs. lossy FP8).
+
 ---
 
 ## Architecture & Kernel Mechanics
@@ -128,7 +142,7 @@ flowchart LR
 - **Sub-`3K` crossover vs. Fair FP8**: At `2,048` tokens (`batch = 1`, `64.9 MiB` KV), 28-layer CUDAGraph decode is `2.05x` faster than BF16 SDPA (`0.521` vs. `1.071 ms`), but `25 us` (`5%`) slower than Fair Full-K32 FP8 (`0.496 ms`) because `65 MiB` does not yet saturate GDDR6 bandwidth enough to amortize `PRMT` + $H_{32}$; `Allotrope-SM89` overtakes Fair FP8 from `4,096` tokens (`1.09x`) up to `131,072` tokens (`1.71x`).
 - **Prefill quantization & large chunked-prefill slices**: `AllotropeSM89AttentionImpl` dispatches uncached fresh prefill (including mixed continuous-batching steps with a fresh-prefill tail) to `flash_attn_varlen_func` while writing compressed KV pages via `sm89_vllm_reshape_and_cache_bf16`. Continuation chunks with `num_computed_tokens > 0` currently execute on the single-query-per-CTA Split-K kernel rather than a `tile_Q = 64` Flash-Decoding/Prefill kernel; fusing $H_{32}$ + `E2M1` packing into a tiled prefill epilogue is deferred.
 - **Bounded `num_fp8_rings` in `vLLM V1`**: The `vLLM V1` backend hashes active requests onto `num_fp8_rings` (default `32` rings = `128` FP8 pages/layer) alongside write-through FP4 slabs; if more than 32 concurrent active sequences collide on a ring slot, the evicted slot falls back cleanly to its write-through FP4 body page.
-- **Phase 2 / Phase 3 boundaries**: Async multi-tier compressed host-DRAM / NVMe KV offloading (`Phase 2`), L2 content-hash prefix deduplication across compressed slabs, sparse top-K page selection, and multi-node RDMA NIC transport (`Phase 3`) are not part of Phase 1.
+- **Phase 3 boundaries**: While **Phase 2** (`src/sm89_fp4kv/cross_tier.py`) implements live `MemAvailable`-guarded async host-pinned compressed page swapping and cross-tier lossless BF16 self-speculative verification, NVMe direct I/O tiers, L2 content-hash prefix deduplication across compressed slabs, sparse top-K page selection, and multi-node RDMA NIC transport (`Phase 3`) remain future work.
 
 ---
 
@@ -158,4 +172,4 @@ print(llm.generate(["Explain virtual page tables in two sentences."], SamplingPa
 sm89-fp4kv-bench --fresh --model /path/to/Qwen3-1.7B --output results/sm89_rtx4080_qwen3_17b.json
 ```
 
-Raw sanitized measurements live in [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json). Licensed under [MIT](LICENSE).
+Raw sanitized measurements live in [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json) and [`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json). Licensed under [MIT](LICENSE).

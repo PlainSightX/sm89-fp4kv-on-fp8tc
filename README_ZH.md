@@ -4,7 +4,7 @@
 
 当前主力推理显卡如 L20、L40S、RTX 4090/4080（`Ada SM89`）以及 H20/H100（`Hopper SM90`）配备原生 FP8 Tensor Core，但没有 Blackwell 架构的硬件 FP4 Tensor Core。本仓库在这些显卡上实现 **Allotrope-SM89**：一套 4-bit（`E2M1`）混合精度分页 KV 缓存引擎与可插拔 `vLLM V1`（`0.11+`）`AttentionBackend`。算子通过单周期寄存器字节置换与免除法微尺度比值查找表，将 4-bit KV 页直接喂入 `100% K=32` 满载的 `SM89` FP8 Tensor Core 指令计算，把单页 KV 显存从 BF16 的 `65,536 B/块` 压至 `18,496 B/块`（缩小 `3.54` 倍，比 FP8 缩小 `1.83` 倍），并在 `RTX 4080 Laptop 12 GiB` 上跑出 `350.3 GB/s` 物理 GDDR6 读取带宽（等效 BF16 带宽 `1,240.7 GB/s`）。
 
-底层结合了 2026 年 12 月的两项推理系统设计——[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) 的离群通道平滑 `FP4 -> FP8` 计算路径与 [Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) 的无填充双精度独立页池及在线降级机制——并在此基础上完成了 4-Warp `cp.async` 双缓冲满载 `K=32` 重构、零竞态按页聚合 KV 写入核、`batch >= 1` 28 层 `torch.cuda.CUDAGraph` 全图捕获，以及 `vLLM V1` 块分配器与连续批处理接入。
+底层结合了 2026 年 12 月的两项推理系统设计——[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) 的离群通道平滑 `FP4 -> FP8` 计算路径与 [Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) 的无填充双精度独立页池及在线降级机制——并在此基础上完成了 4-Warp `cp.async` 双缓冲满载 `K=32` 重构、零竞态按页聚合 KV 写入核、`batch >= 1` 28 层 `torch.cuda.CUDAGraph` 全图捕获、`vLLM V1` 块分配器接入，以及 **Phase 2 主机锁页压缩页异步双缓冲换入换出 + 跨 PCIe 100% 严格无损自投机 BF16 校验引擎**。
 
 ![RTX 4080 SM89 28 层分页解码延迟与满载 K=32 Tensor Core 等效带宽曲线](assets/sm89_decode_scaling.svg)
 
@@ -99,6 +99,20 @@
 | `16,384` | `1,792.0 MiB` (`283.52 ms`) | `507.4 MiB` (`3.53x`) | `5.98 ms` (`89.0`) / `8.05 ms` (`66.1`) | `46.7 GB/s` / `47.1 GB/s` | `95.58 ms`（快 `2.97x`，解码逐位一致） |
 | `32,768` | `3,584.0 MiB` (`566.81 ms`) | `1,013.1 MiB` (`3.54x`) | `9.76 ms` (`108.8`) / `13.75 ms` (`77.3`) | `46.6 GB/s` / `47.2 GB/s` | `185.47 ms`（快 `3.06x`，解码逐位一致） |
 
+### 6. Phase 2：主机锁页压缩页异步换入换出与跨 PCIe 无损自投机 BF16 校验（`16K`–`64K`）
+
+`src/sm89_fp4kv/cross_tier.py` 在实时 `/proc/meminfo`（`MemAvailable`）动态不可换出锁页水位保护下，将 `Allotrope-SM89` 延伸至 GPU–CPU PCIe 跨层存储：
+1. **`AsyncCompressedPageSwapPool`**：面向 `3.54x` 压缩页的双流（`d2h_stream` / `h2d_stream`）事件栅栏主机锁页池，在 `sm89_pd_pack_pages` 后强制插入计算流事件同步与 `record_stream` 生命周期锁，根除异步 D2H 拷贝与 GPU 计算流/显存分配器复用的竞态。
+2. **`DoubleBufferedHostKVVerifier` + `AdaptiveGammaController`**：以显存常驻 `Allotrope-SM89` 4-bit Tensor-Core 缓存作为零额外权重自草稿器（连跑 $\gamma$ 步），通过双缓冲逐层流水跨 PCIe 流式读取主机锁页完整 BF16 KV 一次性批量校验 $Q = \gamma + 1$ 个 token，将有损 4-bit 显存 KV 转化为 **100% 目标校验无损 BF16 输出**，正面击败打满 `13.12–13.28 GB/s` PCIe Gen4 物理极限的公平双缓冲锁页 BF16 基线及有损双缓冲锁页 FP8 基线（每组解码 `64` token，`64K` 启用 Qwen3 官方 `YaRN factor = 2.0`；原始数据见 [`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json)）：
+
+| 上下文（卸载 BF16 KV 体积） | 公平双缓冲锁页 BF16 $Q=1$ | 公平双缓冲锁页 FP8 $Q=1$（有损） | 评测负载与草拟步长 $\gamma$ | 平均兑现 $\mathbb{E}[\tau]$ | 无损自投机延迟 (`ms/tok`) | 较公平 BF16 / 较有损 FP8 加速比 | 峰值 GPU 显存 |
+|---|---:|---:|---|---:|---:|---:|---:|
+| **`16,384`** (`1,792 MiB`) | `143.24 ms` (`13.12 GB/s`) | `73.50 ms` (`25.58 GB/s` eq) | 代码续写 ($\gamma=4$)<br>混淆多针 ($\gamma=16$)<br>多步进位 CoT ($\gamma=16$) | `4.27`<br>`12.80`<br>`12.80` | **`59.80 ms`**<br>**`41.97 ms`**<br>**`42.13 ms`** | **`2.40x`** / **`1.23x`**<br>**`3.41x`** / **`1.75x`**<br>**`3.40x`** / **`1.75x`** | `3,965.5 MiB` |
+| **`32,768`** (`3,584 MiB`) | `284.07 ms` (`13.23 GB/s`) | `144.70 ms` (`25.98 GB/s` eq) | 代码续写 ($\gamma=16$)<br>混淆多针 ($\gamma=16$)<br>多步进位 CoT ($\gamma=16$) | `15.75`<br>`12.80`<br>`12.80` | **`53.92 ms`**<br>**`58.13 ms`**<br>**`55.88 ms`** | **`5.27x`** / **`2.68x`**<br>**`4.89x`** / **`2.49x`**<br>**`5.08x`** / **`2.59x`** | `4,582.6 MiB` |
+| **`65,536`** (`7,168 MiB`, YaRN) | `566.04 ms` (`13.28 GB/s`) | `287.42 ms` (`26.15 GB/s` eq) | 代码续写 ($\gamma=4$ / 固定 $\gamma=16$)<br>混淆多针 ($\gamma=12$)<br>多步进位 CoT ($\gamma=12$) | `2.56` (`2.91`)<br>`6.40`<br>`9.14` | **`282.28 ms`** (`380.89 ms`)<br>**`159.76 ms`**<br>**`110.27 ms`** | **`2.00x`** / **`1.02x`**（$\gamma=16$ 退化至 `0.76x`）<br>**`3.54x`** / **`1.80x`**<br>**`5.13x`** / **`2.61x`** | `5,850.3 MiB`<br>*（显存内 BF16 需 `10,976 MiB`）* |
+
+- **跨 $\gamma$ 逐字恒等与自适应步长边界**：全部 9 组 `长度 × 负载` 在 $\gamma \in \{4, 8, 12, 16\}$ 下的输出 token 序列 `100%` 恒等（`cross_gamma_100pct_identical = true`）。在 `64K` `YaRN` 外推开放代码续写下，$\mathbb{E}[\tau]$ 降至 `2.56–2.91`，盲目固定 $\gamma = 16$ 会因每轮多付 `12` 步无效草稿时间退化至 `380.89 ms/tok`（比有损锁页 FP8 慢 `24%`），而通过 `AdaptiveGammaController` 在线收敛至 $\gamma = 4$（`282.28 ms/tok`）即可守住相对公平 BF16 的 `2.00x` 无损提速与相对有损 FP8 的持平线（`1.02x`）。
+
 ---
 
 ## 核心实现与边界说明
@@ -108,7 +122,7 @@
 3. **当前阶段边界（Phase 1 vs. Phase 2/3）**：
    - **`2K` 超短序列相对公平 FP8 的交叉点**：`batch = 1, 2,048` 长度下 CUDAGraph 解码比 BF16 快 `2.05x`，但因 `65 MiB` 尚未打满显存带宽，比公平满载 FP8（`0.496 ms`）慢 `0.025 ms`（`0.95x`）；从 `4,096` 起反超 FP8（`1.09x -> 1.71x`）。
    - **Prefill 尾声融合与大块 Chunked-Prefill**：`vLLM V1` 后端对未缓存新请求（含混合批末尾的新请求）走 `flash_attn_varlen_func` 并实时量化落盘；已缓存请求的续接分块目前复用单查询 Split-K 核，尚未专门编写 `tile_Q = 64` 的分块 Prefill 融合核。
-   - **Phase 2 / Phase 3 范围**：异步压缩 KV 主机内存/NVMe 分层卸载（Phase 2）、压缩页内容哈希前缀去重、稀疏页选择与多机 RDMA 实卡传输（Phase 3）不在本阶段范围内。
+   - **Phase 3 演进范围**：**Phase 2**（`src/sm89_fp4kv/cross_tier.py`）已完成动态水位保护的主机锁页压缩页异步换入换出与跨层无损 BF16 自投机校验；NVMe 直通分层卸载、压缩页 L2 内容哈希前缀去重、稀疏页选择与多机 RDMA 实卡传输属于后续 **Phase 3** 范围。
 
 ---
 
@@ -127,4 +141,4 @@ python3 tools/check_public_tree.py
 sm89-fp4kv-bench --fresh --model /path/to/Qwen3-1.7B --output results/sm89_rtx4080_qwen3_17b.json
 ```
 
-脱敏实测原始数据位于 [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json)，采用 [MIT](LICENSE) 协议开源。
+脱敏实测原始数据位于 [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json) 与 [`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json)，采用 [MIT](LICENSE) 协议开源。
