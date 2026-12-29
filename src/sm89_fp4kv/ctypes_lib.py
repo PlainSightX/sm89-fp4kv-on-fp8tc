@@ -76,6 +76,7 @@ def get_lib() -> ctypes.CDLL:
     lib = ctypes.CDLL(str(ensure_shared_lib()))
     vp = ctypes.c_void_p
     ci = ctypes.c_int
+    cl = ctypes.c_int64
     cf = ctypes.c_float
 
     lib.sm89_write_kv_paged_bf16.argtypes = [
@@ -85,6 +86,14 @@ def get_lib() -> ctypes.CDLL:
         ci, ci, ci, ci, ci, vp,
     ]
     lib.sm89_write_kv_paged_bf16.restype = ci
+
+    lib.sm89_append_decode_kv_batch_bf16.argtypes = [
+        vp, vp, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp,
+        ci, ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_append_decode_kv_batch_bf16.restype = ci
 
     lib.sm89_demote_fp8_pages_to_fp4.argtypes = [
         vp, vp,
@@ -102,6 +111,24 @@ def get_lib() -> ctypes.CDLL:
         ci, ci, ci, ci, ci, cf, ci, ci, vp,
     ]
     lib.sm89_paged_decode_attention_bf16.restype = ci
+
+    lib.sm89_vllm_reshape_and_cache_bf16.argtypes = [
+        vp, cl, vp, cl, vp,
+        vp, vp, vp, vp, ci, ci,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp, vp,
+        ci, ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_vllm_reshape_and_cache_bf16.restype = ci
+
+    lib.sm89_vllm_paged_attention_bf16.argtypes = [
+        vp, cl, vp, vp, ci, vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp, vp,
+        vp, vp, vp, cl,
+        ci, ci, ci, ci, ci, ci, cf, ci, ci, vp,
+    ]
+    lib.sm89_vllm_paged_attention_bf16.restype = ci
 
     lib.sm89_pd_pack_pages.argtypes = [
         vp, vp,

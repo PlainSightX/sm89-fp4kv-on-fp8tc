@@ -33,7 +33,7 @@ $(CUDA_TEST_BIN): tests/test_sm89_fp4kv_cuda.cu $(SHARED_LIB)
 	$(NVCC) -Iinclude $(NVFLAGS) $< -L$(BUILD) -lsm89_fp4kv -Xlinker -rpath,$(abspath $(BUILD)) -o $@
 
 test: $(CUDA_TEST_BIN)
-	./$(CUDA_TEST_BIN)
+	$(abspath $(CUDA_TEST_BIN))
 
 clean:
 	rm -rf build $(SHARED_LIB) $(CUDA_TEST_BIN) $(BUILD)/sm89_fp4kv_kernels.o

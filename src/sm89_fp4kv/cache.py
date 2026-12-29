@@ -52,7 +52,7 @@ class KVPolicyConfig:
 
 def compute_rope_commutative_k_smoother(
     k_norm_weight: torch.Tensor,
-    alpha: float = 0.5,
+    alpha: float = 0.85,
     min_scale: float = 0.25,
     max_scale: float = 32.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -61,8 +61,8 @@ def compute_rope_commutative_k_smoother(
     For half-rotated RoPE pairs (d, d + 64), isotropic pair scaling gamma_d = gamma_{d+64}
     commutes exactly with the 2D planar rotation R(theta_d):
         R(theta_d) @ diag(s_d, s_d) == diag(s_d, s_d) @ R(theta_d).
-    Using balanced exponent alpha=0.5 splits extreme k_norm channel outliers (up to 34.4x in
-    Qwen3-1.7B Layer 0) evenly across Q and K prior to H_32 Walsh-Hadamard mixing.
+    Using exponent alpha=0.85 shifts extreme k_norm channel outliers (up to 34.4x in
+    Qwen3-1.7B Layer 0) from 4-bit K onto 8-bit E4M3 Q prior to H_32 Walsh-Hadamard mixing.
     """
     if k_norm_weight.numel() != HEAD_DIM:
         raise ValueError(f"Expected k_norm_weight of length {HEAD_DIM}, got {k_norm_weight.numel()}")
@@ -104,6 +104,7 @@ class PagedMixedPrecisionKVLayer:
         self.policy = policy
         self.batch_size = batch_size
         self.device = torch.device(device)
+        self._num_sms = torch.cuda.get_device_properties(self.device).multi_processor_count if self.device.type == "cuda" else 58
         self.max_pages_per_seq = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
 
         if policy.all_fp8:
@@ -345,6 +346,20 @@ class PagedMixedPrecisionKVLayer:
             self._bt_gpu_dirty = False
         return self._bt_gpu, self._seqlens_gpu
 
+    def recommend_num_splits(self, max_pages_active: int, max_ws_splits: int) -> int:
+        ctas_per_split = self.batch_size * self.num_kv_heads
+        ctas_per_wave = 2 * self._num_sms  # 2 co-resident 4-warp CTAs per SM
+        one_wave_splits = max(1, ctas_per_wave // ctas_per_split)
+        two_wave_splits = max(1, (2 * ctas_per_wave) // ctas_per_split)
+        # Keep >= 8 2-page tiles (16 pages = 256 tokens) per split when possible, avoiding partial tail waves
+        if max_pages_active >= 3072 and two_wave_splits <= max_ws_splits:
+            target = two_wave_splits
+        elif max_pages_active <= 128:
+            target = min(one_wave_splits, max(1, max_pages_active // 16))
+        else:
+            target = one_wave_splits
+        return max(1, min(max_ws_splits, max_pages_active, target))
+
     def decode_attention(
         self,
         q_bf16: torch.Tensor,
@@ -352,6 +367,7 @@ class PagedMixedPrecisionKVLayer:
         workspace_ml: torch.Tensor,
         num_splits: int | None = None,
         softmax_scale: float | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Execute SM89 FP8 Tensor-Core paged decode attention for query [batch, num_q_heads, 128]."""
         if q_bf16.dtype != torch.bfloat16 or q_bf16.shape != (self.batch_size, self.num_q_heads, HEAD_DIM):
@@ -363,17 +379,16 @@ class PagedMixedPrecisionKVLayer:
         max_pages_active = max(1, max((sl + PAGE_SIZE - 1) // PAGE_SIZE for sl in self.seq_lens))
         max_ws_splits = workspace_o.shape[2]
         if num_splits is None:
-            # Target >= 2 waves across 58 Ada SMs (116 CTAs)
-            target_splits = max(1, (128 + self.batch_size * self.num_kv_heads - 1) // (self.batch_size * self.num_kv_heads))
-            num_splits = min(max_ws_splits, max_pages_active, max(target_splits, max_pages_active // 32))
+            num_splits = self.recommend_num_splits(max_pages_active, max_ws_splits)
         else:
-            num_splits = max(1, min(num_splits, max_ws_splits, max_pages_active))
+            num_splits = max(1, min(num_splits, max_ws_splits))
 
         if softmax_scale is None:
             softmax_scale = 1.0 / math.sqrt(HEAD_DIM)
 
-        q_c = q_bf16.contiguous()
-        out = torch.empty_like(q_c)
+        q_c = q_bf16 if q_bf16.is_contiguous() else q_bf16.contiguous()
+        if out is None:
+            out = torch.empty_like(q_c)
         qs_ptr = ctypes.c_void_p(self.q_smooth.data_ptr()) if self.q_smooth is not None else ctypes.c_void_p(0)
         stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
 
