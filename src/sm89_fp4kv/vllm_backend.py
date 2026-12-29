@@ -142,8 +142,12 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
         seq_lens: torch.Tensor
         block_table: torch.Tensor
         slot_mapping: torch.Tensor
-        is_pure_decode: bool
-        is_fresh_prefill: bool
+        paged_num_tokens: int
+        paged_num_reqs: int
+        is_paged_pure_decode: bool
+        fresh_tok_start: int
+        fresh_cu_seqlens: torch.Tensor | None
+        fresh_max_q: int
         num_splits: int
 
     class AllotropeSM89MetadataBuilder(AttentionMetadataBuilder[AllotropeSM89Metadata]):
@@ -207,13 +211,59 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             max_q = cam.max_query_len
             max_s = cam.max_seq_len
             is_pure_decode = (max_q == 1) and (num_actual == num_reqs)
-            is_fresh_prefill = (
-                (not for_cg)
-                and (not is_pure_decode)
-                and (flash_attn_varlen_func is not None)
-                and bool((cam.num_computed_tokens_cpu[:num_reqs] == 0).all())
-            )
-            num_splits = self._choose_splits(num_actual, max_s, for_cg=for_cg)
+
+            if for_cg or is_pure_decode or flash_attn_varlen_func is None or num_reqs <= 0:
+                num_splits = self._choose_splits(num_actual, max_s, for_cg=for_cg)
+                return AllotropeSM89Metadata(
+                    num_actual_tokens=num_actual,
+                    num_reqs=num_reqs,
+                    max_query_len=max_q,
+                    max_seq_len=max_s,
+                    query_start_loc=cam.query_start_loc,
+                    seq_lens=cam.seq_lens,
+                    block_table=cam.block_table_tensor,
+                    slot_mapping=cam.slot_mapping,
+                    paged_num_tokens=num_actual,
+                    paged_num_reqs=num_reqs,
+                    is_paged_pure_decode=is_pure_decode,
+                    fresh_tok_start=num_actual,
+                    fresh_cu_seqlens=None,
+                    fresh_max_q=0,
+                    num_splits=num_splits,
+                )
+
+            # Partition mixed continuous-batching steps into [0..k) cached/decode requests
+            # and [k..num_reqs) uncached fresh-prefill tail requests
+            nc_cpu = cam.num_computed_tokens_cpu[:num_reqs]
+            qsl_cpu = cam.query_start_loc_cpu[: num_reqs + 1]
+            k = num_reqs
+            while k > 0 and int(nc_cpu[k - 1].item()) == 0:
+                k -= 1
+
+            paged_num_reqs = k
+            paged_num_tokens = int(qsl_cpu[k].item())
+            is_paged_pure_decode = (paged_num_tokens == paged_num_reqs)
+            if paged_num_reqs > 0:
+                paged_max_s = int(cam.seq_lens_cpu[:paged_num_reqs].max().item())
+                num_splits = self._choose_splits(paged_num_tokens, paged_max_s, for_cg=False)
+            else:
+                num_splits = 1
+
+            if k < num_reqs:
+                fresh_tok_start = paged_num_tokens
+                q_lens_fresh = qsl_cpu[k + 1 : num_reqs + 1] - qsl_cpu[k:num_reqs]
+                fresh_max_q = int(q_lens_fresh.max().item())
+                if k == 0:
+                    fresh_cu_seqlens = cam.query_start_loc[: num_reqs + 1]
+                else:
+                    fresh_cu_seqlens = (qsl_cpu[k : num_reqs + 1] - fresh_tok_start).to(
+                        device=cam.query_start_loc.device, dtype=torch.int32
+                    )
+            else:
+                fresh_tok_start = num_actual
+                fresh_cu_seqlens = None
+                fresh_max_q = 0
+
             return AllotropeSM89Metadata(
                 num_actual_tokens=num_actual,
                 num_reqs=num_reqs,
@@ -223,8 +273,12 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                 seq_lens=cam.seq_lens,
                 block_table=cam.block_table_tensor,
                 slot_mapping=cam.slot_mapping,
-                is_pure_decode=is_pure_decode,
-                is_fresh_prefill=is_fresh_prefill,
+                paged_num_tokens=paged_num_tokens,
+                paged_num_reqs=paged_num_reqs,
+                is_paged_pure_decode=is_paged_pure_decode,
+                fresh_tok_start=fresh_tok_start,
+                fresh_cu_seqlens=fresh_cu_seqlens,
+                fresh_max_q=fresh_max_q,
                 num_splits=num_splits,
             )
 
@@ -449,68 +503,70 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             if num_actual <= 0:
                 return output
 
-            # 2a. Fresh uncached prefill fast-path via FlashAttention-2 varlen BF16 Tensor Cores
-            if attn_metadata.is_fresh_prefill and flash_attn_varlen_func is not None:
-                cu_q = attn_metadata.query_start_loc[: attn_metadata.num_reqs + 1]
+            # 2a. Full-K32 4-Warp SM89 FP8 Tensor-Core Paged Attention for cached decode / chunked-prefill prefix [0..paged_num_reqs)
+            paged_toks = attn_metadata.paged_num_tokens
+            if paged_toks > 0:
+                ws_o, ws_ml = _SharedSplitKWorkspace.ensure(
+                    query.device, paged_toks, self.num_heads, max_splits=attn_metadata.num_splits
+                )
+                qsl_ptr = (
+                    ctypes.c_void_p(0)
+                    if attn_metadata.is_paged_pure_decode
+                    else ctypes.c_void_p(attn_metadata.query_start_loc.data_ptr())
+                )
+                rc = lib.sm89_vllm_paged_attention_bf16(
+                    ctypes.c_void_p(query.data_ptr()),
+                    int(query.stride(0)),
+                    qs_ptr,
+                    ctypes.c_void_p(attn_metadata.block_table.data_ptr()),
+                    bt_stride,
+                    ctypes.c_void_p(attn_metadata.seq_lens.data_ptr()),
+                    qsl_ptr,
+                    ctypes.c_void_p(k_fp4_d.data_ptr()),
+                    ctypes.c_void_p(k_fp4_ms.data_ptr()),
+                    ctypes.c_void_p(k_fp4_ps.data_ptr()),
+                    ctypes.c_void_p(v_fp4_d.data_ptr()),
+                    ctypes.c_void_p(v_fp4_ms.data_ptr()),
+                    ctypes.c_void_p(v_fp4_ps.data_ptr()),
+                    k8_d_ptr,
+                    k8_s_ptr,
+                    v8_d_ptr,
+                    v8_s_ptr,
+                    owner_ptr,
+                    ctypes.c_void_p(ws_o.data_ptr()),
+                    ctypes.c_void_p(ws_ml.data_ptr()),
+                    ctypes.c_void_p(output.data_ptr()),
+                    int(output.stride(0)),
+                    int(paged_toks),
+                    int(attn_metadata.paged_num_reqs),
+                    int(self.num_heads),
+                    int(self.num_kv_heads),
+                    int(attn_metadata.num_splits),
+                    int(self.num_fp8_rings),
+                    float(self.scale),
+                    int(self.policy.apply_hadamard_k),
+                    int(self.policy.apply_hadamard_v),
+                    stream,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"sm89_vllm_paged_attention_bf16 failed with CUDA error {rc}")
+
+            # 2b. Uncached fresh-prefill tail [k..num_reqs) via FlashAttention-2 varlen BF16 Tensor Cores
+            if attn_metadata.fresh_cu_seqlens is not None and flash_attn_varlen_func is not None:
+                t0 = attn_metadata.fresh_tok_start
                 fa_out = flash_attn_varlen_func(
-                    q=query[:num_actual],
-                    k=key[:num_actual],
-                    v=value[:num_actual],
-                    cu_seqlens_q=cu_q,
-                    cu_seqlens_k=cu_q,
-                    max_seqlen_q=attn_metadata.max_query_len,
-                    max_seqlen_k=attn_metadata.max_seq_len,
+                    q=query[t0:num_actual],
+                    k=key[t0:num_actual],
+                    v=value[t0:num_actual],
+                    cu_seqlens_q=attn_metadata.fresh_cu_seqlens,
+                    cu_seqlens_k=attn_metadata.fresh_cu_seqlens,
+                    max_seqlen_q=attn_metadata.fresh_max_q,
+                    max_seqlen_k=attn_metadata.fresh_max_q,
                     softmax_scale=self.scale,
                     causal=True,
                 )
-                output[:num_actual].copy_(fa_out)
-                return output
+                output[t0:num_actual].copy_(fa_out)
 
-            # 2b. Full-K32 4-Warp SM89 FP8 Tensor-Core Paged Attention (pure decode CUDA Graph + chunked/mixed ragged)
-            ws_o, ws_ml = _SharedSplitKWorkspace.ensure(
-                query.device, num_actual, self.num_heads, max_splits=attn_metadata.num_splits
-            )
-            qsl_ptr = (
-                ctypes.c_void_p(0)
-                if attn_metadata.is_pure_decode
-                else ctypes.c_void_p(attn_metadata.query_start_loc.data_ptr())
-            )
-            rc = lib.sm89_vllm_paged_attention_bf16(
-                ctypes.c_void_p(query.data_ptr()),
-                int(query.stride(0)),
-                qs_ptr,
-                ctypes.c_void_p(attn_metadata.block_table.data_ptr()),
-                bt_stride,
-                ctypes.c_void_p(attn_metadata.seq_lens.data_ptr()),
-                qsl_ptr,
-                ctypes.c_void_p(k_fp4_d.data_ptr()),
-                ctypes.c_void_p(k_fp4_ms.data_ptr()),
-                ctypes.c_void_p(k_fp4_ps.data_ptr()),
-                ctypes.c_void_p(v_fp4_d.data_ptr()),
-                ctypes.c_void_p(v_fp4_ms.data_ptr()),
-                ctypes.c_void_p(v_fp4_ps.data_ptr()),
-                k8_d_ptr,
-                k8_s_ptr,
-                v8_d_ptr,
-                v8_s_ptr,
-                owner_ptr,
-                ctypes.c_void_p(ws_o.data_ptr()),
-                ctypes.c_void_p(ws_ml.data_ptr()),
-                ctypes.c_void_p(output.data_ptr()),
-                int(output.stride(0)),
-                int(num_actual),
-                int(attn_metadata.num_reqs),
-                int(self.num_heads),
-                int(self.num_kv_heads),
-                int(attn_metadata.num_splits),
-                int(self.num_fp8_rings),
-                float(self.scale),
-                int(self.policy.apply_hadamard_k),
-                int(self.policy.apply_hadamard_v),
-                stream,
-            )
-            if rc != 0:
-                raise RuntimeError(f"sm89_vllm_paged_attention_bf16 failed with CUDA error {rc}")
             return output
 
     return (
