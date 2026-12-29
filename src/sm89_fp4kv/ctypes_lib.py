@@ -38,7 +38,14 @@ def ensure_shared_lib() -> Path:
             return lib_path
 
     build_dir.mkdir(parents=True, exist_ok=True)
-    cuda_root = os.environ.get("CUDA_HOME") or os.environ.get("CUDA") or "/usr/local/cuda"
+    cuda_root = os.environ.get("CUDA_HOME") or os.environ.get("CUDA")
+    if not cuda_root:
+        try:
+            from torch.utils.cpp_extension import CUDA_HOME as TORCH_CUDA_HOME
+            cuda_root = TORCH_CUDA_HOME
+        except Exception:
+            cuda_root = None
+    cuda_root = cuda_root or "/usr/local/cuda"
     nvcc = shutil.which("nvcc") or str(Path(cuda_root) / "bin" / "nvcc")
     cxx = os.environ.get("CXX", "").strip()
     if not cxx:

@@ -1,4 +1,4 @@
-"""Allotrope-style mixed-precision Virtual Page Table (VPT) KV cache & PD wire codec."""
+"""Allotrope-style mixed-precision Virtual Page Table (VPT) KV cache, batched CUDA Graph runner & page DMA codec."""
 
 from __future__ import annotations
 
@@ -104,16 +104,20 @@ class PagedMixedPrecisionKVLayer:
         self.policy = policy
         self.batch_size = batch_size
         self.device = torch.device(device)
-        self._num_sms = torch.cuda.get_device_properties(self.device).multi_processor_count if self.device.type == "cuda" else 58
+        self._num_sms = (
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+            if self.device.type == "cuda"
+            else 58
+        )
         self.max_pages_per_seq = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
 
         if policy.all_fp8:
-            max_fp8_pages = batch_size * self.max_pages_per_seq + 4
+            max_fp8_pages = batch_size * self.max_pages_per_seq + 4 * batch_size
             max_fp4_pages = 1
         else:
             protected = policy.sink_fp8_pages + policy.recent_fp8_pages + 2
             max_fp8_pages = max(1, batch_size * min(self.max_pages_per_seq, protected))
-            max_fp4_pages = max(1, batch_size * self.max_pages_per_seq + 4)
+            max_fp4_pages = max(1, batch_size * self.max_pages_per_seq + 4 * batch_size)
 
         self.max_fp4_pages = max_fp4_pages
         self.max_fp8_pages = max_fp8_pages
@@ -138,6 +142,12 @@ class PagedMixedPrecisionKVLayer:
             self.q_smooth = None
             self.k_smooth_inv = None
 
+        # Persistent device metadata tensors (updated in-place via copy_ so CUDAGraph pointers stay valid)
+        self._bt_gpu = torch.zeros((self.batch_size, self.max_pages_per_seq), dtype=torch.int32, device=self.device)
+        self._seqlens_gpu = torch.zeros((self.batch_size,), dtype=torch.int32, device=self.device)
+        self._bt_host = torch.zeros((self.batch_size, self.max_pages_per_seq), dtype=torch.int32)
+        self._seqlens_host = torch.zeros((self.batch_size,), dtype=torch.int32)
+
         self._shuffle_pages = shuffle_pages
         self._seed = seed
         self.reset()
@@ -150,14 +160,13 @@ class PagedMixedPrecisionKVLayer:
         else:
             fp4_order = list(range(self.max_fp4_pages))
             fp8_order = list(range(self.max_fp8_pages))
-        # Pop from end in O(1)
         self._free_fp4: list[int] = list(reversed(fp4_order))
         self._free_fp8: list[int] = list(reversed(fp8_order))
         self.seq_lens: list[int] = [0] * self.batch_size
         self.vpt_tables: list[list[int]] = [[] for _ in range(self.batch_size)]
-        self._bt_gpu_dirty = True
-        self._bt_gpu = torch.zeros((self.batch_size, self.max_pages_per_seq), dtype=torch.int32, device=self.device)
-        self._seqlens_gpu = torch.zeros((self.batch_size,), dtype=torch.int32, device=self.device)
+        self._bt_gpu.zero_()
+        self._seqlens_gpu.zero_()
+        self._bt_gpu_dirty = False
 
     def _alloc_vpt_page(self, want_fp8: bool) -> int:
         if want_fp8:
@@ -175,18 +184,29 @@ class PagedMixedPrecisionKVLayer:
         else:
             self._free_fp4.append(phys)
 
-    def _demote_page_in_place(self, batch_idx: int, logical_pg: int) -> None:
-        vpt_old = self.vpt_tables[batch_idx][logical_pg]
-        if not (vpt_old & VPT_TIER_FP8_BIT):
+    def _demote_pages_batch(self, pairs: list[tuple[int, int]]) -> None:
+        """Demote a list of (batch_idx, logical_pg) FP8 pages into FP4 in a single kernel launch."""
+        if not pairs:
             return
-        src_fp8_phys = vpt_old & VPT_PHYS_MASK
-        dst_fp4_phys = self._alloc_vpt_page(want_fp8=False)
+        src_list: list[int] = []
+        dst_list: list[int] = []
+        active_pairs: list[tuple[int, int, int, int]] = []
+        for b_idx, l_pg in pairs:
+            vpt_old = self.vpt_tables[b_idx][l_pg]
+            if not (vpt_old & VPT_TIER_FP8_BIT):
+                continue
+            src_fp8 = vpt_old & VPT_PHYS_MASK
+            dst_fp4 = self._alloc_vpt_page(want_fp8=False)
+            src_list.append(src_fp8)
+            dst_list.append(dst_fp4)
+            active_pairs.append((b_idx, l_pg, src_fp8, dst_fp4))
+        if not active_pairs:
+            return
 
-        src_t = torch.tensor([src_fp8_phys], dtype=torch.int32, device=self.device)
-        dst_t = torch.tensor([dst_fp4_phys], dtype=torch.int32, device=self.device)
-        lib = get_lib()
+        src_t = torch.tensor(src_list, dtype=torch.int32, device=self.device)
+        dst_t = torch.tensor(dst_list, dtype=torch.int32, device=self.device)
         stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
-        rc = lib.sm89_demote_fp8_pages_to_fp4(
+        rc = get_lib().sm89_demote_fp8_pages_to_fp4(
             ctypes.c_void_p(src_t.data_ptr()),
             ctypes.c_void_p(dst_t.data_ptr()),
             ctypes.c_void_p(self.k_fp8_data.data_ptr()),
@@ -199,15 +219,19 @@ class PagedMixedPrecisionKVLayer:
             ctypes.c_void_p(self.v_fp4_data.data_ptr()),
             ctypes.c_void_p(self.v_fp4_mscale.data_ptr()),
             ctypes.c_void_p(self.v_fp4_pscale.data_ptr()),
-            1,
+            len(active_pairs),
             self.num_kv_heads,
             stream,
         )
         if rc != 0:
             raise RuntimeError(f"sm89_demote_fp8_pages_to_fp4 failed with CUDA error {rc}")
-        self._free_fp8.append(src_fp8_phys)
-        self.vpt_tables[batch_idx][logical_pg] = dst_fp4_phys
+        for b_idx, l_pg, src_fp8, dst_fp4 in active_pairs:
+            self._free_fp8.append(src_fp8)
+            self.vpt_tables[b_idx][l_pg] = dst_fp4
         self._bt_gpu_dirty = True
+
+    def _demote_page_in_place(self, batch_idx: int, logical_pg: int) -> None:
+        self._demote_pages_batch([(batch_idx, logical_pg)])
 
     def _should_prefill_page_be_fp8(self, logical_pg: int, total_target_pages: int) -> bool:
         if self.policy.all_fp8:
@@ -236,14 +260,15 @@ class PagedMixedPrecisionKVLayer:
         target_pages = (new_len + PAGE_SIZE - 1) // PAGE_SIZE
         table = self.vpt_tables[batch_idx]
 
-        # First demote any existing full non-sink FP8 pages that will fall outside the new recent window,
-        # returning their FP8 physical slots to _free_fp8 before allocating new recent FP8 pages.
         if not self.policy.all_fp8 and self.policy.recent_fp8_pages > 0:
             full_pages_before_new = cur_len // PAGE_SIZE
             recent_cutoff = target_pages - self.policy.recent_fp8_pages
-            for pg_idx in range(self.policy.sink_fp8_pages, min(full_pages_before_new, recent_cutoff)):
-                if table[pg_idx] & VPT_TIER_FP8_BIT:
-                    self._demote_page_in_place(batch_idx, pg_idx)
+            to_demote = [
+                (batch_idx, pg_idx)
+                for pg_idx in range(self.policy.sink_fp8_pages, min(full_pages_before_new, recent_cutoff))
+                if table[pg_idx] & VPT_TIER_FP8_BIT
+            ]
+            self._demote_pages_batch(to_demote)
 
         while len(table) < target_pages:
             pg_idx = len(table)
@@ -259,7 +284,6 @@ class PagedMixedPrecisionKVLayer:
         stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
         ks_ptr = ctypes.c_void_p(self.k_smooth_inv.data_ptr()) if self.k_smooth_inv is not None else ctypes.c_void_p(0)
 
-        # Fast full-page path for page-aligned prefix chunks
         aligned_start = (cur_len % PAGE_SIZE) == 0
         full_tok_count = (num_new // PAGE_SIZE) * PAGE_SIZE if aligned_start else 0
 
@@ -322,27 +346,109 @@ class PagedMixedPrecisionKVLayer:
                 stream,
             )
             if rc != 0:
-                raise RuntimeError(f"sm89_write_kv_paged_bf16 (tokens) failed with CUDA error {rc}")
+                raise RuntimeError(f"sm89_write_kv_paged_bf16 (grouped_pages) failed with CUDA error {rc}")
 
         self.seq_lens[batch_idx] = new_len
-        # If a newly completed recent page just pushed an older page out of the recent window, demote now
         if not self.policy.all_fp8 and self.policy.recent_fp8_pages > 0:
             full_pages_now = new_len // PAGE_SIZE
             recent_cutoff = target_pages - self.policy.recent_fp8_pages
-            for pg_idx in range(self.policy.sink_fp8_pages, min(full_pages_now, recent_cutoff)):
-                if table[pg_idx] & VPT_TIER_FP8_BIT:
-                    self._demote_page_in_place(batch_idx, pg_idx)
+            to_demote = [
+                (batch_idx, pg_idx)
+                for pg_idx in range(self.policy.sink_fp8_pages, min(full_pages_now, recent_cutoff))
+                if table[pg_idx] & VPT_TIER_FP8_BIT
+            ]
+            self._demote_pages_batch(to_demote)
 
         self._bt_gpu_dirty = True
 
+    def append_decode_step_batch(self, k_bf16: torch.Tensor, v_bf16: torch.Tensor) -> None:
+        """Append 1 new decode token per batch sequence ([batch_size, num_kv_heads, 128]) in one fused GPU launch."""
+        if k_bf16.dtype != torch.bfloat16 or v_bf16.dtype != torch.bfloat16:
+            raise TypeError("k_bf16 and v_bf16 must be torch.bfloat16")
+        if k_bf16.shape != (self.batch_size, self.num_kv_heads, HEAD_DIM):
+            raise ValueError(
+                f"Expected shape {(self.batch_size, self.num_kv_heads, HEAD_DIM)}, got {tuple(k_bf16.shape)}"
+            )
+
+        pre_demote: list[tuple[int, int]] = []
+        for b in range(self.batch_size):
+            cur_len = self.seq_lens[b]
+            new_len = cur_len + 1
+            target_pages = (new_len + PAGE_SIZE - 1) // PAGE_SIZE
+            if not self.policy.all_fp8 and self.policy.recent_fp8_pages > 0:
+                full_before = cur_len // PAGE_SIZE
+                cutoff = target_pages - self.policy.recent_fp8_pages
+                for pg_idx in range(self.policy.sink_fp8_pages, min(full_before, cutoff)):
+                    if self.vpt_tables[b][pg_idx] & VPT_TIER_FP8_BIT:
+                        pre_demote.append((b, pg_idx))
+        self._demote_pages_batch(pre_demote)
+
+        for b in range(self.batch_size):
+            new_len = self.seq_lens[b] + 1
+            target_pages = (new_len + PAGE_SIZE - 1) // PAGE_SIZE
+            while len(self.vpt_tables[b]) < target_pages:
+                pg_idx = len(self.vpt_tables[b])
+                want_fp8 = self._should_prefill_page_be_fp8(pg_idx, target_pages)
+                self.vpt_tables[b].append(self._alloc_vpt_page(want_fp8))
+            self.seq_lens[b] = new_len
+
+        self._bt_gpu_dirty = True
+        bt_gpu, sl_gpu = self.sync_metadata_to_gpu()
+
+        k_c = k_bf16 if k_bf16.is_contiguous() else k_bf16.contiguous()
+        v_c = v_bf16 if v_bf16.is_contiguous() else v_bf16.contiguous()
+        ks_ptr = ctypes.c_void_p(self.k_smooth_inv.data_ptr()) if self.k_smooth_inv is not None else ctypes.c_void_p(0)
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+        rc = get_lib().sm89_append_decode_kv_batch_bf16(
+            ctypes.c_void_p(k_c.data_ptr()),
+            ctypes.c_void_p(v_c.data_ptr()),
+            ks_ptr,
+            ctypes.c_void_p(bt_gpu.data_ptr()),
+            ctypes.c_void_p(sl_gpu.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_scale.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_scale.data_ptr()),
+            self.batch_size,
+            self.num_kv_heads,
+            self.max_pages_per_seq,
+            int(self.policy.apply_hadamard_k),
+            int(self.policy.apply_hadamard_v),
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm89_append_decode_kv_batch_bf16 failed with CUDA error {rc}")
+
+        post_demote: list[tuple[int, int]] = []
+        if not self.policy.all_fp8 and self.policy.recent_fp8_pages > 0:
+            for b in range(self.batch_size):
+                new_len = self.seq_lens[b]
+                target_pages = (new_len + PAGE_SIZE - 1) // PAGE_SIZE
+                full_now = new_len // PAGE_SIZE
+                cutoff = target_pages - self.policy.recent_fp8_pages
+                for pg_idx in range(self.policy.sink_fp8_pages, min(full_now, cutoff)):
+                    if self.vpt_tables[b][pg_idx] & VPT_TIER_FP8_BIT:
+                        post_demote.append((b, pg_idx))
+        if post_demote:
+            self._demote_pages_batch(post_demote)
+            self.sync_metadata_to_gpu()
+
     def sync_metadata_to_gpu(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Update persistent _bt_gpu and _seqlens_gpu IN-PLACE so captured CUDAGraph pointers remain valid."""
         if self._bt_gpu_dirty:
-            bt_host = torch.zeros((self.batch_size, self.max_pages_per_seq), dtype=torch.int32)
+            self._bt_host.zero_()
             for b, tbl in enumerate(self.vpt_tables):
                 if tbl:
-                    bt_host[b, : len(tbl)] = torch.tensor(tbl, dtype=torch.int32)
-            self._bt_gpu = bt_host.to(device=self.device, dtype=torch.int32)
-            self._seqlens_gpu = torch.tensor(self.seq_lens, dtype=torch.int32, device=self.device)
+                    self._bt_host[b, : len(tbl)] = torch.tensor(tbl, dtype=torch.int32)
+                self._seqlens_host[b] = self.seq_lens[b]
+            self._bt_gpu.copy_(self._bt_host, non_blocking=False)
+            self._seqlens_gpu.copy_(self._seqlens_host, non_blocking=False)
             self._bt_gpu_dirty = False
         return self._bt_gpu, self._seqlens_gpu
 
@@ -351,7 +457,6 @@ class PagedMixedPrecisionKVLayer:
         ctas_per_wave = 2 * self._num_sms  # 2 co-resident 4-warp CTAs per SM
         one_wave_splits = max(1, ctas_per_wave // ctas_per_split)
         two_wave_splits = max(1, (2 * ctas_per_wave) // ctas_per_split)
-        # Keep >= 8 2-page tiles (16 pages = 256 tokens) per split when possible, avoiding partial tail waves
         if max_pages_active >= 3072 and two_wave_splits <= max_ws_splits:
             target = two_wave_splits
         elif max_pages_active <= 128:
@@ -368,6 +473,7 @@ class PagedMixedPrecisionKVLayer:
         num_splits: int | None = None,
         softmax_scale: float | None = None,
         out: torch.Tensor | None = None,
+        sync_metadata: bool = True,
     ) -> torch.Tensor:
         """Execute SM89 FP8 Tensor-Core paged decode attention for query [batch, num_q_heads, 128]."""
         if q_bf16.dtype != torch.bfloat16 or q_bf16.shape != (self.batch_size, self.num_q_heads, HEAD_DIM):
@@ -375,10 +481,14 @@ class PagedMixedPrecisionKVLayer:
                 f"Expected BF16 query of shape {(self.batch_size, self.num_q_heads, HEAD_DIM)}, "
                 f"got {q_bf16.dtype} {tuple(q_bf16.shape)}"
             )
-        bt_gpu, sl_gpu = self.sync_metadata_to_gpu()
-        max_pages_active = max(1, max((sl + PAGE_SIZE - 1) // PAGE_SIZE for sl in self.seq_lens))
+        if sync_metadata:
+            bt_gpu, sl_gpu = self.sync_metadata_to_gpu()
+        else:
+            bt_gpu, sl_gpu = self._bt_gpu, self._seqlens_gpu
+
         max_ws_splits = workspace_o.shape[2]
         if num_splits is None:
+            max_pages_active = max(1, max((sl + PAGE_SIZE - 1) // PAGE_SIZE for sl in self.seq_lens))
             num_splits = self.recommend_num_splits(max_pages_active, max_ws_splits)
         else:
             num_splits = max(1, min(num_splits, max_ws_splits))
@@ -432,6 +542,9 @@ class PagedMixedPrecisionKVLayer:
             else:
                 total += self.num_kv_heads * FP4_WIRE_BYTES_PER_PAGE_HEAD
         return total
+
+    def total_batch_active_kv_bytes(self) -> int:
+        return sum(self.active_kv_bytes(b) for b in range(self.batch_size))
 
     def tier_page_counts(self, batch_idx: int = 0) -> tuple[int, int]:
         fp4_n = sum(1 for v in self.vpt_tables[batch_idx] if not (v & VPT_TIER_FP8_BIT))
@@ -523,8 +636,82 @@ class PagedMixedPrecisionKVLayer:
                 raise RuntimeError(f"sm89_pd_unpack_pages failed with CUDA error {rc}")
 
 
+class AllotropeDecodeGraphRunner:
+    """Zero-launch-tax torch.cuda.CUDAGraph wrapper across all layers of AllotropeMixedPrecisionKVCache.
+
+    Because PagedMixedPrecisionKVLayer updates `_bt_gpu` and `_seqlens_gpu` in-place via `.copy_()`,
+    a single captured graph remains valid across arbitrary streaming decode steps and live FP8->FP4
+    page demotions without graph recapture.
+    """
+
+    def __init__(
+        self,
+        cache: "AllotropeMixedPrecisionKVCache",
+        num_splits: int | None = None,
+        softmax_scale: float | None = None,
+    ) -> None:
+        self.cache = cache
+        self.device = cache.device
+        for layer in cache.layers:
+            layer.sync_metadata_to_gpu()
+
+        if num_splits is None:
+            max_pages_active = max(1, max((sl + PAGE_SIZE - 1) // PAGE_SIZE for sl in cache.layers[0].seq_lens))
+            self.num_splits = cache.layers[0].recommend_num_splits(max_pages_active, cache.max_splits)
+        else:
+            self.num_splits = max(1, min(num_splits, cache.max_splits))
+        self.softmax_scale = softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(HEAD_DIM))
+
+        shape = (cache.batch_size, cache.num_q_heads, HEAD_DIM)
+        self.static_q = torch.zeros(shape, dtype=torch.bfloat16, device=self.device)
+        self.static_outs = [
+            torch.empty(shape, dtype=torch.bfloat16, device=self.device)
+            for _ in range(cache.num_layers)
+        ]
+
+        # Warmup on side stream before CUDAGraph capture
+        capture_stream = torch.cuda.Stream(device=self.device)
+        capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(capture_stream):
+            for _ in range(3):
+                for l_idx, layer in enumerate(cache.layers):
+                    layer.decode_attention(
+                        self.static_q,
+                        cache.workspace_o,
+                        cache.workspace_ml,
+                        num_splits=self.num_splits,
+                        softmax_scale=self.softmax_scale,
+                        out=self.static_outs[l_idx],
+                        sync_metadata=False,
+                    )
+        torch.cuda.current_stream(self.device).wait_stream(capture_stream)
+
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=capture_stream):
+            for l_idx, layer in enumerate(cache.layers):
+                layer.decode_attention(
+                    self.static_q,
+                    cache.workspace_o,
+                    cache.workspace_ml,
+                    num_splits=self.num_splits,
+                    softmax_scale=self.softmax_scale,
+                    out=self.static_outs[l_idx],
+                    sync_metadata=False,
+                )
+        torch.cuda.synchronize(self.device)
+
+    def replay(self, q_bf16: torch.Tensor | None = None, sync_metadata: bool = True) -> list[torch.Tensor]:
+        if sync_metadata:
+            for layer in self.cache.layers:
+                layer.sync_metadata_to_gpu()
+        if q_bf16 is not None:
+            self.static_q.copy_(q_bf16)
+        self.graph.replay()
+        return self.static_outs
+
+
 class AllotropeMixedPrecisionKVCache:
-    """Multi-layer Allotrope mixed-precision paged KV cache for 28-layer Qwen3-1.7B & GQA LLMs."""
+    """Multi-layer Allotrope mixed-precision paged KV cache for 28-layer Qwen3 & GQA LLMs."""
 
     def __init__(
         self,
@@ -587,8 +774,26 @@ class AllotropeMixedPrecisionKVCache:
     def total_active_kv_bytes(self, batch_idx: int = 0) -> int:
         return sum(layer.active_kv_bytes(batch_idx) for layer in self.layers)
 
+    def total_batch_active_kv_bytes(self) -> int:
+        return sum(layer.total_batch_active_kv_bytes() for layer in self.layers)
+
     def append_layer_kv(self, layer_idx: int, k_bf16: torch.Tensor, v_bf16: torch.Tensor, batch_idx: int = 0) -> None:
         self.layers[layer_idx].append_kv(k_bf16, v_bf16, batch_idx=batch_idx)
+
+    def append_layer_batch_kv(self, layer_idx: int, k_bf16: torch.Tensor, v_bf16: torch.Tensor) -> None:
+        """Append [batch_size, T, num_kv_heads, 128] or [batch_size, num_kv_heads, 128] across all batch items."""
+        layer = self.layers[layer_idx]
+        if k_bf16.ndim == 3:
+            layer.append_decode_step_batch(k_bf16, v_bf16)
+        elif k_bf16.ndim == 4 and k_bf16.shape[1] == 1:
+            layer.append_decode_step_batch(k_bf16[:, 0], v_bf16[:, 0])
+        elif k_bf16.ndim == 4:
+            if k_bf16.shape[0] != self.batch_size:
+                raise ValueError(f"Expected batch dim {self.batch_size}, got {k_bf16.shape[0]}")
+            for b in range(self.batch_size):
+                layer.append_kv(k_bf16[b], v_bf16[b], batch_idx=b)
+        else:
+            raise ValueError(f"Expected 3D or 4D K/V tensor, got shape {tuple(k_bf16.shape)}")
 
     def decode_layer(
         self,
@@ -596,6 +801,7 @@ class AllotropeMixedPrecisionKVCache:
         q_bf16: torch.Tensor,
         num_splits: int | None = None,
         softmax_scale: float | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.layers[layer_idx].decode_attention(
             q_bf16,
@@ -603,4 +809,12 @@ class AllotropeMixedPrecisionKVCache:
             workspace_ml=self.workspace_ml,
             num_splits=num_splits,
             softmax_scale=softmax_scale,
+            out=out,
         )
+
+    def capture_decode_graph(
+        self,
+        num_splits: int | None = None,
+        softmax_scale: float | None = None,
+    ) -> AllotropeDecodeGraphRunner:
+        return AllotropeDecodeGraphRunner(self, num_splits=num_splits, softmax_scale=softmax_scale)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sm89-fp4kv-on-fp8tc"
-version = "0.1.0"
-description = "Fused Hadamard-rotated E2M1 FP4 KV cache with Allotrope mixed-precision VPT and PRMT register unpack on Ada SM89 FP8 Tensor Cores"
+version = "0.2.0"
+description = "Pluggable vLLM V1 & CUDA-Graph 4-bit (E2M1) mixed-precision paged attention engine on Ada SM89 FP8 Tensor Cores"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -19,12 +19,18 @@ gpu = [
     "transformers>=4.51",
     "safetensors>=0.4",
 ]
+vllm = [
+    "vllm>=0.11.0",
+]
 dev = [
     "pytest>=8.0",
 ]
 
 [project.scripts]
 sm89-fp4kv-bench = "sm89_fp4kv.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+allotrope_sm89 = "sm89_fp4kv.vllm_backend:register_vllm_plugin"
 
 [tool.setuptools.packages.find]
 where = ["src"]

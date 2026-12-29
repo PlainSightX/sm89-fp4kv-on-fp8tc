@@ -1,0 +1,640 @@
+"""Pluggable vLLM V1 (0.11+) Allotrope-SM89 FP4-on-FP8-Tensor-Core AttentionBackend.
+
+Integrates directly with vLLM V1's AttentionBackendEnum.CUSTOM, unified_attention custom ops,
+piecewise & full-decode CUDA Graphs, chunked prefill, and KVCacheSpec block capacity planning:
+- Shrinks physical KV page footprint from 65,536 B/block (BF16, 16 tok x 8 KV x 128D) to
+  18,496 B/block (2,312 B/page-head = 3.54x higher KV token capacity in vLLM's block allocator).
+- Auto-discovers sibling QK-Norm weights (e.g. Qwen3 `self_attn.k_norm.weight`) at model load
+  time to configure zero-calibration RoPE-commutative channel smoothers (alpha = 0.85).
+- Maintains a bounded per-layer GPU FP8 Sink + Recent-48 ring cache (allocated before vLLM's
+  memory profiling pass so VRAM budgeting is 100% exact) alongside write-through FP4 body slabs.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import gc
+import os
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar
+
+import torch
+
+from .cache import (
+    FP4_MSCALE_BYTES,
+    FP4_PACKED_BYTES,
+    FP4_WIRE_BYTES_PER_PAGE_HEAD,
+    FP8_DATA_BYTES,
+    HEAD_DIM,
+    KVPolicyConfig,
+    PAGE_SIZE,
+    PolicyName,
+    compute_rope_commutative_k_smoother,
+)
+from .ctypes_lib import get_lib
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+_ACTIVE_POLICY: KVPolicyConfig = KVPolicyConfig.from_name("dovetail_sm89")
+_NUM_FP8_RINGS: int = 32  # 32 concurrent request rings * 4 pages (1 Sink + 3 Recent) = 128 FP8 pages/layer (~4.1 MiB/layer)
+_ORIG_GET_KV_CACHE_SPEC: Any = None
+_INSTALLED: bool = False
+
+
+class _SharedSplitKWorkspace:
+    """Per-device reusable Split-K workspace shared across all decoder layers on a stream."""
+
+    _buffers: ClassVar[dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]]] = {}
+
+    @classmethod
+    def ensure(
+        cls,
+        device: torch.device,
+        min_tokens: int,
+        num_q_heads: int,
+        max_splits: int = 32,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        key = (dev_idx, num_q_heads)
+        cur = cls._buffers.get(key)
+        if cur is not None and cur[0].shape[0] >= min_tokens and cur[0].shape[2] >= max_splits:
+            return cur
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"Split-K workspace capacity ({0 if cur is None else cur[0].shape[0]}) exceeded during CUDA Graph capture ({min_tokens})"
+            )
+        alloc_toks = max(512, min_tokens)
+        alloc_splits = max(32, max_splits)
+        ws_o = torch.empty((alloc_toks, num_q_heads, alloc_splits, HEAD_DIM), dtype=torch.float32, device=device)
+        ws_ml = torch.empty((alloc_toks, num_q_heads, alloc_splits, 2), dtype=torch.float32, device=device)
+        cls._buffers[key] = (ws_o, ws_ml)
+        return ws_o, ws_ml
+
+
+def _slice_fp4_soa_views(
+    kv_cache: torch.Tensor,
+    num_kv_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-copy partition of vLLM's [num_blocks, num_kv_heads * 2312] uint8 KV tensor into SoA slabs."""
+    raw = kv_cache.view(torch.uint8).view(-1)
+    num_blocks = kv_cache.shape[0]
+    ph = num_blocks * num_kv_heads
+
+    b_data = ph * FP4_PACKED_BYTES   # ph * 1024 (16-byte aligned)
+    b_ms = ph * FP4_MSCALE_BYTES     # ph * 128  (16-byte aligned)
+    b_ps = ph * 4                    # ph * 4    (4-byte float aligned)
+
+    off0 = 0
+    off1 = off0 + b_data
+    off2 = off1 + b_data
+    off3 = off2 + b_ms
+    off4 = off3 + b_ms
+    off5 = off4 + b_ps
+    off6 = off5 + b_ps
+
+    k_fp4_data = raw[off0:off1]
+    v_fp4_data = raw[off1:off2]
+    k_fp4_mscale = raw[off2:off3]
+    v_fp4_mscale = raw[off3:off4]
+    k_fp4_pscale = raw[off4:off5].view(torch.float32)
+    v_fp4_pscale = raw[off5:off6].view(torch.float32)
+    return k_fp4_data, k_fp4_mscale, k_fp4_pscale, v_fp4_data, v_fp4_mscale, v_fp4_pscale
+
+
+def _build_vllm_classes() -> tuple[type, type, type, type]:
+    """Lazily import vLLM V1 base classes so importing sm89_fp4kv does not require vLLM."""
+    from vllm.attention.backends.abstract import (
+        AttentionBackend,
+        AttentionImpl,
+        AttentionType,
+    )
+    from vllm.config.cache import CacheDType
+    from vllm.v1.attention.backends.utils import (
+        AttentionCGSupport,
+        AttentionMetadataBuilder,
+        CommonAttentionMetadata,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec
+
+    try:
+        from vllm.vllm_flash_attn import flash_attn_varlen_func
+    except Exception:
+        flash_attn_varlen_func = None
+
+    @dataclass(frozen=True)
+    class AllotropeFP4AttentionSpec(FullAttentionSpec):
+        """FullAttentionSpec reporting exact 2,312 B/page-head compressed FP4 block byte size."""
+
+        @property
+        def page_size_bytes(self) -> int:
+            if _ACTIVE_POLICY.all_fp8:
+                return self.num_kv_heads * (2 * (FP8_DATA_BYTES + 64))
+            return self.num_kv_heads * FP4_WIRE_BYTES_PER_PAGE_HEAD
+
+    @dataclass
+    class AllotropeSM89Metadata:
+        num_actual_tokens: int
+        num_reqs: int
+        max_query_len: int
+        max_seq_len: int
+        query_start_loc: torch.Tensor
+        seq_lens: torch.Tensor
+        block_table: torch.Tensor
+        slot_mapping: torch.Tensor
+        is_pure_decode: bool
+        is_fresh_prefill: bool
+        num_splits: int
+
+    class AllotropeSM89MetadataBuilder(AttentionMetadataBuilder[AllotropeSM89Metadata]):
+        _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+
+        def __init__(
+            self,
+            kv_cache_spec: AttentionSpec,
+            layer_names: list[str],
+            vllm_config: "VllmConfig",
+            device: torch.device,
+        ) -> None:
+            super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+            self.block_size = kv_cache_spec.block_size
+            model_config = vllm_config.model_config
+            self.num_heads_q = model_config.get_num_attention_heads(vllm_config.parallel_config)
+            self.num_heads_kv = model_config.get_num_kv_heads(vllm_config.parallel_config)
+            self.headdim = model_config.get_head_size()
+            self.num_sms = (
+                torch.cuda.get_device_properties(device).multi_processor_count
+                if device.type == "cuda"
+                else 58
+            )
+            max_seqs = max(64, vllm_config.scheduler_config.max_num_seqs)
+            max_batched = max(max_seqs, getattr(vllm_config.scheduler_config, "max_num_batched_tokens", 2048))
+            # Pre-allocate shared Split-K workspace prior to CUDA Graph capture
+            _SharedSplitKWorkspace.ensure(device, max(max_seqs, min(max_batched, 2048)), self.num_heads_q, max_splits=32)
+
+        def _choose_splits(self, num_q_toks: int, max_seq_len: int, for_cg: bool) -> int:
+            ctas_per_split = max(1, num_q_toks * self.num_heads_kv)
+            one_wave = max(1, (2 * self.num_sms) // ctas_per_split)
+            if for_cg:
+                return min(32, one_wave)
+            max_pages = max(1, (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE)
+            two_wave = max(1, (4 * self.num_sms) // ctas_per_split)
+            target = two_wave if max_pages >= 3072 else one_wave
+            return max(1, min(32, max_pages, target))
+
+        def build_for_cudagraph_capture(
+            self, common_attn_metadata: CommonAttentionMetadata
+        ) -> AllotropeSM89Metadata:
+            meta = self._build_impl(common_attn_metadata, for_cg=True)
+            meta.seq_lens.fill_(1)
+            return meta
+
+        def build(
+            self,
+            common_prefix_len: int,
+            common_attn_metadata: CommonAttentionMetadata,
+            fast_build: bool = False,
+        ) -> AllotropeSM89Metadata:
+            return self._build_impl(common_attn_metadata, for_cg=False)
+
+        def _build_impl(
+            self,
+            cam: CommonAttentionMetadata,
+            for_cg: bool,
+        ) -> AllotropeSM89Metadata:
+            num_actual = cam.num_actual_tokens
+            num_reqs = cam.num_reqs
+            max_q = cam.max_query_len
+            max_s = cam.max_seq_len
+            is_pure_decode = (max_q == 1) and (num_actual == num_reqs)
+            is_fresh_prefill = (
+                (not for_cg)
+                and (not is_pure_decode)
+                and (flash_attn_varlen_func is not None)
+                and bool((cam.num_computed_tokens_cpu[:num_reqs] == 0).all())
+            )
+            num_splits = self._choose_splits(num_actual, max_s, for_cg=for_cg)
+            return AllotropeSM89Metadata(
+                num_actual_tokens=num_actual,
+                num_reqs=num_reqs,
+                max_query_len=max_q,
+                max_seq_len=max_s,
+                query_start_loc=cam.query_start_loc,
+                seq_lens=cam.seq_lens,
+                block_table=cam.block_table_tensor,
+                slot_mapping=cam.slot_mapping,
+                is_pure_decode=is_pure_decode,
+                is_fresh_prefill=is_fresh_prefill,
+                num_splits=num_splits,
+            )
+
+    class AllotropeSM89AttentionBackend(AttentionBackend):
+        accept_output_buffer: bool = True
+        supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+        supported_kernel_block_sizes: ClassVar[list[int]] = [PAGE_SIZE]
+        supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "fp8", "fp8_e4m3"]
+
+        @staticmethod
+        def get_name() -> str:
+            # Must match AttentionBackendEnum.CUSTOM for Attention.__init__ lookup
+            return "CUSTOM"
+
+        @staticmethod
+        def get_impl_cls() -> type["AllotropeSM89AttentionImpl"]:
+            return AllotropeSM89AttentionImpl
+
+        @staticmethod
+        def get_kv_cache_shape(
+            num_blocks: int,
+            block_size: int,
+            num_kv_heads: int,
+            head_size: int,
+            cache_dtype_str: str = "auto",
+        ) -> tuple[int, ...]:
+            if block_size != PAGE_SIZE:
+                raise ValueError(f"Allotrope-SM89 requires block_size={PAGE_SIZE}, got {block_size}")
+            if head_size != HEAD_DIM:
+                raise ValueError(f"Allotrope-SM89 requires head_size={HEAD_DIM}, got {head_size}")
+            row_bytes = (
+                num_kv_heads * (2 * (FP8_DATA_BYTES + 64))
+                if _ACTIVE_POLICY.all_fp8
+                else num_kv_heads * FP4_WIRE_BYTES_PER_PAGE_HEAD
+            )
+            return (num_blocks, row_bytes)
+
+        @staticmethod
+        def use_cascade_attention(*args: Any, **kwargs: Any) -> bool:
+            return False
+
+        @staticmethod
+        def get_builder_cls() -> type[AllotropeSM89MetadataBuilder]:
+            return AllotropeSM89MetadataBuilder
+
+        @classmethod
+        def supports_head_size(cls, head_size: int) -> bool:
+            return head_size == HEAD_DIM
+
+        @classmethod
+        def supports_compute_capability(cls, capability: Any) -> bool:
+            major = getattr(capability, "major", capability[0] if isinstance(capability, tuple) else 0)
+            minor = getattr(capability, "minor", capability[1] if isinstance(capability, tuple) else 0)
+            return (major, minor) >= (8, 9)
+
+    class AllotropeSM89AttentionImpl(AttentionImpl):
+        def __init__(
+            self,
+            num_heads: int,
+            head_size: int,
+            scale: float,
+            num_kv_heads: int,
+            alibi_slopes: list[float] | None,
+            sliding_window: int | None,
+            kv_cache_dtype: str,
+            logits_soft_cap: float | None = None,
+            attn_type: str = AttentionType.DECODER,
+            kv_sharing_target_layer_name: str | None = None,
+            **kwargs: Any,
+        ) -> None:
+            if head_size != HEAD_DIM:
+                raise ValueError(f"Allotrope-SM89 requires head_size={HEAD_DIM}, got {head_size}")
+            if alibi_slopes is not None or sliding_window is not None or logits_soft_cap is not None:
+                raise NotImplementedError("ALiBi, sliding_window, and logits_soft_cap are not supported in Phase 1")
+            self.num_heads = num_heads
+            self.head_size = head_size
+            self.scale = float(scale)
+            self.num_kv_heads = num_kv_heads
+            self.kv_cache_dtype = kv_cache_dtype
+            self.attn_type = attn_type
+            self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+
+            self.policy = _ACTIVE_POLICY
+            self.num_fp8_rings = (
+                _NUM_FP8_RINGS
+                if (not self.policy.all_fp8 and (self.policy.sink_fp8_pages + self.policy.recent_fp8_pages) > 0)
+                else 0
+            )
+            self.q_smooth: torch.Tensor | None = None
+            self.k_smooth_inv: torch.Tensor | None = None
+
+            # Auxiliary GPU FP8 Sink + Recent-48 ring buffers (allocated in process_weights_after_loading
+            # BEFORE vLLM's memory profiling run so available_memory accounts for them accurately)
+            self.k_fp8_data: torch.Tensor | None = None
+            self.k_fp8_scale: torch.Tensor | None = None
+            self.v_fp8_data: torch.Tensor | None = None
+            self.v_fp8_scale: torch.Tensor | None = None
+            self.fp8_ring_owner: torch.Tensor | None = None
+            self._soa_cache_ptr: int = -1
+            self._soa_views: tuple[torch.Tensor, ...] | None = None
+
+        def supports_quant_query_input(self) -> bool:
+            return False
+
+        def _ensure_ring_buffers(self, device: torch.device) -> None:
+            if self.num_fp8_rings <= 0 or self.fp8_ring_owner is not None:
+                return
+            num_fp8_pages = self.num_fp8_rings * 4
+            self.k_fp8_data = torch.zeros((num_fp8_pages, self.num_kv_heads, FP8_DATA_BYTES), dtype=torch.uint8, device=device)
+            self.k_fp8_scale = torch.ones((num_fp8_pages, self.num_kv_heads, PAGE_SIZE), dtype=torch.float32, device=device)
+            self.v_fp8_data = torch.zeros((num_fp8_pages, self.num_kv_heads, FP8_DATA_BYTES), dtype=torch.uint8, device=device)
+            self.v_fp8_scale = torch.ones((num_fp8_pages, self.num_kv_heads, PAGE_SIZE), dtype=torch.float32, device=device)
+            self.fp8_ring_owner = torch.full((num_fp8_pages,), -1, dtype=torch.int32, device=device)
+
+        def _discover_sibling_k_norm(self, layer: torch.nn.Module, device: torch.device) -> None:
+            if not self.policy.use_k_smooth or self.q_smooth is not None:
+                return
+            for ref in gc.get_referrers(layer):
+                if isinstance(ref, dict) and ref.get("attn") is layer and "k_norm" in ref:
+                    kn_mod = ref["k_norm"]
+                    w = getattr(kn_mod, "weight", None)
+                    if isinstance(w, torch.Tensor) and w.numel() == HEAD_DIM:
+                        qs, ksi = compute_rope_commutative_k_smoother(w, alpha=self.policy.smooth_alpha)
+                        self.q_smooth = qs.to(device=device, dtype=torch.float32).contiguous()
+                        self.k_smooth_inv = ksi.to(device=device, dtype=torch.float32).contiguous()
+                    break
+
+        def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+            self._ensure_ring_buffers(dev)
+            get_lib()  # Ensure shared library is loaded prior to graph capture
+
+        def _get_fp4_views(
+            self, kv_cache: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            ptr = kv_cache.data_ptr()
+            if self._soa_views is None or self._soa_cache_ptr != ptr:
+                self._soa_views = _slice_fp4_soa_views(kv_cache, self.num_kv_heads)
+                self._soa_cache_ptr = ptr
+            return self._soa_views  # type: ignore[return-value]
+
+        def forward(
+            self,
+            layer: torch.nn.Module,
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            kv_cache: torch.Tensor,
+            attn_metadata: AllotropeSM89Metadata | None,
+            output: torch.Tensor | None = None,
+            output_scale: torch.Tensor | None = None,
+            output_block_scale: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if output is None:
+                output = torch.empty_like(query)
+            if attn_metadata is None or kv_cache.numel() == 0:
+                # vLLM V1 memory profiling pass
+                self._discover_sibling_k_norm(layer, query.device)
+                self._ensure_ring_buffers(query.device)
+                return output.zero_()
+
+            if self.policy.use_k_smooth and self.q_smooth is None and not torch.cuda.is_current_stream_capturing():
+                self._discover_sibling_k_norm(layer, query.device)
+            self._ensure_ring_buffers(query.device)
+
+            k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps = self._get_fp4_views(kv_cache)
+            lib = get_lib()
+            stream = ctypes.c_void_p(torch.cuda.current_stream(query.device).cuda_stream)
+
+            qs_ptr = ctypes.c_void_p(self.q_smooth.data_ptr()) if self.q_smooth is not None else ctypes.c_void_p(0)
+            ksi_ptr = ctypes.c_void_p(self.k_smooth_inv.data_ptr()) if self.k_smooth_inv is not None else ctypes.c_void_p(0)
+
+            k8_d_ptr = ctypes.c_void_p(self.k_fp8_data.data_ptr()) if self.k_fp8_data is not None else ctypes.c_void_p(0)
+            k8_s_ptr = ctypes.c_void_p(self.k_fp8_scale.data_ptr()) if self.k_fp8_scale is not None else ctypes.c_void_p(0)
+            v8_d_ptr = ctypes.c_void_p(self.v_fp8_data.data_ptr()) if self.v_fp8_data is not None else ctypes.c_void_p(0)
+            v8_s_ptr = ctypes.c_void_p(self.v_fp8_scale.data_ptr()) if self.v_fp8_scale is not None else ctypes.c_void_p(0)
+            owner_ptr = (
+                ctypes.c_void_p(self.fp8_ring_owner.data_ptr())
+                if self.fp8_ring_owner is not None
+                else ctypes.c_void_p(0)
+            )
+
+            num_slot_tokens = attn_metadata.slot_mapping.shape[0]
+            bt_stride = int(attn_metadata.block_table.stride(0))
+
+            # 1. Fused Ragged Strided reshape_and_cache (writes FP4 slab + Sink/Recent-48 FP8 ring)
+            if self.kv_sharing_target_layer_name is None and key is not None and value is not None:
+                rc = lib.sm89_vllm_reshape_and_cache_bf16(
+                    ctypes.c_void_p(key.data_ptr()),
+                    int(key.stride(0)),
+                    ctypes.c_void_p(value.data_ptr()),
+                    int(value.stride(0)),
+                    ksi_ptr,
+                    ctypes.c_void_p(attn_metadata.slot_mapping.data_ptr()),
+                    ctypes.c_void_p(attn_metadata.query_start_loc.data_ptr()),
+                    ctypes.c_void_p(attn_metadata.seq_lens.data_ptr()),
+                    ctypes.c_void_p(attn_metadata.block_table.data_ptr()),
+                    bt_stride,
+                    int(attn_metadata.num_reqs),
+                    ctypes.c_void_p(k_fp4_d.data_ptr()),
+                    ctypes.c_void_p(k_fp4_ms.data_ptr()),
+                    ctypes.c_void_p(k_fp4_ps.data_ptr()),
+                    ctypes.c_void_p(v_fp4_d.data_ptr()),
+                    ctypes.c_void_p(v_fp4_ms.data_ptr()),
+                    ctypes.c_void_p(v_fp4_ps.data_ptr()),
+                    k8_d_ptr,
+                    k8_s_ptr,
+                    v8_d_ptr,
+                    v8_s_ptr,
+                    owner_ptr,
+                    int(num_slot_tokens),
+                    int(self.num_kv_heads),
+                    int(self.num_fp8_rings),
+                    int(self.policy.apply_hadamard_k),
+                    int(self.policy.apply_hadamard_v),
+                    stream,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"sm89_vllm_reshape_and_cache_bf16 failed with CUDA error {rc}")
+
+            num_actual = attn_metadata.num_actual_tokens
+            if num_actual <= 0:
+                return output
+
+            # 2a. Fresh uncached prefill fast-path via FlashAttention-2 varlen BF16 Tensor Cores
+            if attn_metadata.is_fresh_prefill and flash_attn_varlen_func is not None:
+                cu_q = attn_metadata.query_start_loc[: attn_metadata.num_reqs + 1]
+                fa_out = flash_attn_varlen_func(
+                    q=query[:num_actual],
+                    k=key[:num_actual],
+                    v=value[:num_actual],
+                    cu_seqlens_q=cu_q,
+                    cu_seqlens_k=cu_q,
+                    max_seqlen_q=attn_metadata.max_query_len,
+                    max_seqlen_k=attn_metadata.max_seq_len,
+                    softmax_scale=self.scale,
+                    causal=True,
+                )
+                output[:num_actual].copy_(fa_out)
+                return output
+
+            # 2b. Full-K32 4-Warp SM89 FP8 Tensor-Core Paged Attention (pure decode CUDA Graph + chunked/mixed ragged)
+            ws_o, ws_ml = _SharedSplitKWorkspace.ensure(
+                query.device, num_actual, self.num_heads, max_splits=attn_metadata.num_splits
+            )
+            qsl_ptr = (
+                ctypes.c_void_p(0)
+                if attn_metadata.is_pure_decode
+                else ctypes.c_void_p(attn_metadata.query_start_loc.data_ptr())
+            )
+            rc = lib.sm89_vllm_paged_attention_bf16(
+                ctypes.c_void_p(query.data_ptr()),
+                int(query.stride(0)),
+                qs_ptr,
+                ctypes.c_void_p(attn_metadata.block_table.data_ptr()),
+                bt_stride,
+                ctypes.c_void_p(attn_metadata.seq_lens.data_ptr()),
+                qsl_ptr,
+                ctypes.c_void_p(k_fp4_d.data_ptr()),
+                ctypes.c_void_p(k_fp4_ms.data_ptr()),
+                ctypes.c_void_p(k_fp4_ps.data_ptr()),
+                ctypes.c_void_p(v_fp4_d.data_ptr()),
+                ctypes.c_void_p(v_fp4_ms.data_ptr()),
+                ctypes.c_void_p(v_fp4_ps.data_ptr()),
+                k8_d_ptr,
+                k8_s_ptr,
+                v8_d_ptr,
+                v8_s_ptr,
+                owner_ptr,
+                ctypes.c_void_p(ws_o.data_ptr()),
+                ctypes.c_void_p(ws_ml.data_ptr()),
+                ctypes.c_void_p(output.data_ptr()),
+                int(output.stride(0)),
+                int(num_actual),
+                int(attn_metadata.num_reqs),
+                int(self.num_heads),
+                int(self.num_kv_heads),
+                int(attn_metadata.num_splits),
+                int(self.num_fp8_rings),
+                float(self.scale),
+                int(self.policy.apply_hadamard_k),
+                int(self.policy.apply_hadamard_v),
+                stream,
+            )
+            if rc != 0:
+                raise RuntimeError(f"sm89_vllm_paged_attention_bf16 failed with CUDA error {rc}")
+            return output
+
+    return (
+        AllotropeFP4AttentionSpec,
+        AllotropeSM89MetadataBuilder,
+        AllotropeSM89AttentionBackend,
+        AllotropeSM89AttentionImpl,
+    )
+
+
+_VLLM_CLASSES: tuple[type, type, type, type] | None = None
+
+
+def get_vllm_backend_classes() -> tuple[type, type, type, type]:
+    global _VLLM_CLASSES
+    if _VLLM_CLASSES is None:
+        _VLLM_CLASSES = _build_vllm_classes()
+    return _VLLM_CLASSES
+
+
+def __getattr__(name: str) -> Any:
+    mapping = {
+        "AllotropeFP4AttentionSpec": 0,
+        "AllotropeSM89MetadataBuilder": 1,
+        "AllotropeSM89AttentionBackend": 2,
+        "AllotropeSM89AttentionImpl": 3,
+    }
+    if name in mapping:
+        return get_vllm_backend_classes()[mapping[name]]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def install_vllm_allotrope_backend(
+    policy: PolicyName | KVPolicyConfig = "dovetail_sm89",
+    num_fp8_rings: int = 32,
+    force_inprocess_v1: bool = True,
+) -> type:
+    """Register and activate Allotrope-SM89 as vLLM V1's CUSTOM AttentionBackend.
+
+    When `force_inprocess_v1=True` (default for programmatic usage without pip entry-points),
+    sets `VLLM_ENABLE_V1_MULTIPROCESSING=0` so spawned EngineCore workers inherit the
+    in-memory registration cleanly without modifying the Python virtual environment.
+    """
+    global _ACTIVE_POLICY, _NUM_FP8_RINGS, _ORIG_GET_KV_CACHE_SPEC, _INSTALLED
+    if num_fp8_rings > 0 and (num_fp8_rings & (num_fp8_rings - 1)) != 0:
+        raise ValueError(f"num_fp8_rings must be 0 or a power of 2, got {num_fp8_rings}")
+
+    _ACTIVE_POLICY = KVPolicyConfig.from_name(policy) if isinstance(policy, str) else policy
+    _NUM_FP8_RINGS = num_fp8_rings
+
+    if force_inprocess_v1:
+        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+
+    from vllm.attention.backends.registry import AttentionBackendEnum, register_backend
+    from vllm.attention.layer import Attention
+    from vllm.attention.selector import _cached_get_attn_backend, global_force_attn_backend
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, spec_manager_map
+
+    spec_cls, _, backend_cls, _ = get_vllm_backend_classes()
+    spec_manager_map[spec_cls] = FullAttentionManager
+
+    register_backend(
+        AttentionBackendEnum.CUSTOM,
+        f"{__name__}.AllotropeSM89AttentionBackend",
+    )
+    _cached_get_attn_backend.cache_clear()
+    global_force_attn_backend(AttentionBackendEnum.CUSTOM)
+
+    if not _INSTALLED:
+        _ORIG_GET_KV_CACHE_SPEC = Attention.get_kv_cache_spec
+
+        def _patched_get_kv_cache_spec(self: Attention, vllm_config: "VllmConfig") -> Any:
+            if self.attn_backend is backend_cls and self.sliding_window is None:
+                return spec_cls(
+                    block_size=vllm_config.cache_config.block_size,
+                    num_kv_heads=self.num_kv_heads,
+                    head_size=self.head_size,
+                    dtype=torch.uint8,
+                )
+            return _ORIG_GET_KV_CACHE_SPEC(self, vllm_config)
+
+        Attention.get_kv_cache_spec = _patched_get_kv_cache_spec  # type: ignore[method-assign]
+        _INSTALLED = True
+
+    return backend_cls
+
+
+def uninstall_vllm_allotrope_backend() -> None:
+    """Restore vLLM V1's default automatic attention backend selection and KVCacheSpec."""
+    global _ORIG_GET_KV_CACHE_SPEC, _INSTALLED
+    from vllm.attention.backends.registry import AttentionBackendEnum
+    from vllm.attention.layer import Attention
+    from vllm.attention.selector import _cached_get_attn_backend, global_force_attn_backend
+    from vllm.v1.core.single_type_kv_cache_manager import spec_manager_map
+
+    global_force_attn_backend(None)
+    AttentionBackendEnum.CUSTOM.clear_override()
+    _cached_get_attn_backend.cache_clear()
+    if _VLLM_CLASSES is not None:
+        spec_manager_map.pop(_VLLM_CLASSES[0], None)
+
+    if _INSTALLED and _ORIG_GET_KV_CACHE_SPEC is not None:
+        Attention.get_kv_cache_spec = _ORIG_GET_KV_CACHE_SPEC  # type: ignore[method-assign]
+        _ORIG_GET_KV_CACHE_SPEC = None
+        _INSTALLED = False
+
+
+def register_vllm_plugin() -> None:
+    """Entry-point hook for `[project.entry-points.\"vllm.general_plugins\"]`.
+
+    Registers `AttentionBackendEnum.CUSTOM` in all vLLM processes without forcing it globally
+    unless `VLLM_ATTENTION_BACKEND=CUSTOM` or `SM89_FP4KV_AUTO_ENABLE=1` is set.
+    """
+    try:
+        from vllm.attention.backends.registry import AttentionBackendEnum, register_backend
+    except Exception:
+        return
+
+    register_backend(
+        AttentionBackendEnum.CUSTOM,
+        f"{__name__}.AllotropeSM89AttentionBackend",
+    )
+    if os.environ.get("SM89_FP4KV_AUTO_ENABLE", "").strip() == "1" or (
+        os.environ.get("VLLM_ATTENTION_BACKEND", "").strip() == "CUSTOM"
+    ):
+        pol_env = os.environ.get("SM89_FP4KV_POLICY", "dovetail_sm89").strip()
+        install_vllm_allotrope_backend(policy=pol_env, force_inprocess_v1=False)  # type: ignore[arg-type]

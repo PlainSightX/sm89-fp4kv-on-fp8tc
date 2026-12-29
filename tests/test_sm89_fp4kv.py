@@ -1,7 +1,8 @@
-"""Unit and GPU contract tests for sm89-fp4kv-on-fp8tc."""
+"""Unit, CUDA Graph, and vLLM V1 backend contract tests for sm89-fp4kv-on-fp8tc."""
 
 from __future__ import annotations
 
+import ctypes
 import math
 import subprocess
 from pathlib import Path
@@ -19,8 +20,11 @@ from sm89_fp4kv import (
     KVPolicyConfig,
     PagedMixedPrecisionKVLayer,
     compute_rope_commutative_k_smoother,
+    install_vllm_allotrope_backend,
+    uninstall_vllm_allotrope_backend,
 )
-from sm89_fp4kv.ctypes_lib import ensure_shared_lib
+from sm89_fp4kv.ctypes_lib import ensure_shared_lib, get_lib
+from sm89_fp4kv.vllm_backend import _slice_fp4_soa_views
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 requires_sm89 = pytest.mark.skipif(
@@ -29,17 +33,28 @@ requires_sm89 = pytest.mark.skipif(
 )
 
 
+def _has_vllm() -> bool:
+    try:
+        import vllm  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 def test_rope_commutative_smoother_commutes_with_planar_rotation() -> None:
     torch.manual_seed(0)
     k_norm_w = torch.ones(HEAD_DIM) * 1.8
     k_norm_w[5] = 68.0
     k_norm_w[39] = 24.0
 
-    q_smooth, k_smooth_inv = compute_rope_commutative_k_smoother(k_norm_w, alpha=0.5)
-    assert q_smooth.shape == (HEAD_DIM,)
-    assert torch.allclose(q_smooth * k_smooth_inv, torch.ones(HEAD_DIM), atol=1e-6)
-    # Pair symmetry: s[d] == s[d + 64] guarantees exact RoPE commutativity
-    assert torch.equal(q_smooth[:64], q_smooth[64:])
+    # Default alpha matches KVPolicyConfig.smooth_alpha (0.85)
+    pol = KVPolicyConfig.from_name("dovetail_sm89")
+    q_def, k_def_inv = compute_rope_commutative_k_smoother(k_norm_w)
+    q_pol, _ = compute_rope_commutative_k_smoother(k_norm_w, alpha=pol.smooth_alpha)
+    assert torch.equal(q_def, q_pol)
+    assert q_def.shape == (HEAD_DIM,)
+    assert torch.allclose(q_def * k_def_inv, torch.ones(HEAD_DIM), atol=1e-6)
+    assert torch.equal(q_def[:64], q_def[64:])
 
     # Verify exact algebraic invariance under half-rotated RoPE
     theta = torch.randn(64)
@@ -59,10 +74,9 @@ def test_rope_commutative_smoother_commutes_with_planar_rotation() -> None:
     k_post = apply_rope(k_pre)
 
     dot_orig = torch.dot(q_post, k_post)
-    dot_smoothed = torch.dot(q_post * q_smooth, k_post * k_smooth_inv)
+    dot_smoothed = torch.dot(q_post * q_def, k_post * k_def_inv)
     assert torch.allclose(dot_orig, dot_smoothed, rtol=1e-5, atol=1e-4)
-    # Pre-RoPE smoothing equals post-RoPE smoothing
-    assert torch.allclose(apply_rope(k_pre * k_smooth_inv), k_post * k_smooth_inv, rtol=1e-5, atol=1e-5)
+    assert torch.allclose(apply_rope(k_pre * k_def_inv), k_post * k_def_inv, rtol=1e-5, atol=1e-5)
 
 
 def test_public_tree_hygiene_passes() -> None:
@@ -118,7 +132,6 @@ def test_dovetail_outperforms_naive_e2m1_under_qwen3_style_outliers() -> None:
     num_q_heads = 16
     num_kv_heads = 8
 
-    # Inject Qwen3 Layer-0 style 34x k_norm channel gain + local recent-token spike
     k_norm_w = torch.ones(HEAD_DIM) * 1.9
     k_norm_w[3] = 65.0
     k_norm_w[41] = 28.0
@@ -180,15 +193,12 @@ def test_streaming_decode_auto_demotes_recent_fp8_pages_to_fp4_body() -> None:
         shuffle_pages=True,
     )
 
-    # Prefill 64 tokens (4 pages: 1 sink FP8 + 3 recent FP8 -> 0 FP4 pages initially)
     layer.append_kv(
         torch.randn((64, num_kv_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda"),
         torch.randn((64, num_kv_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda"),
     )
     assert layer.tier_page_counts(0) == (0, 4)
 
-    # Stream 50 single-token decode appends -> total 114 tokens = 8 pages:
-    # Page 0 stays FP8 sink, Pages 5..7 (last 3 pages) stay FP8 recent, Pages 1..4 MUST be auto-demoted to FP4!
     for _ in range(50):
         layer.append_kv(
             torch.randn((1, num_kv_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda"),
@@ -205,8 +215,6 @@ def test_streaming_decode_auto_demotes_recent_fp8_pages_to_fp4_body() -> None:
     out = layer.decode_attention(q, ws_o, ws_ml)
     assert torch.isfinite(out).all()
 
-
-    # Also verify multi-chunk large prefill bursts recycle the bounded FP8 recent pool without exhaustion
     chunked = PagedMixedPrecisionKVLayer(
         num_kv_heads=num_kv_heads,
         num_q_heads=num_q_heads,
@@ -223,6 +231,235 @@ def test_streaming_decode_auto_demotes_recent_fp8_pages_to_fp4_body() -> None:
 
 
 @requires_sm89
+def test_batched_variable_length_decode_and_cudagraph_in_place_streaming() -> None:
+    torch.manual_seed(314)
+    batch_size = 4
+    num_layers = 3
+    num_q_heads = 16
+    num_kv_heads = 8
+    init_lens = [71, 145, 223, 309]
+
+    cache = AllotropeMixedPrecisionKVCache(
+        num_layers=num_layers,
+        num_kv_heads=num_kv_heads,
+        num_q_heads=num_q_heads,
+        policy="dovetail_sm89",
+        max_seq_len=512,
+        batch_size=batch_size,
+        shuffle_pages=True,
+    )
+
+    k_hist: list[list[torch.Tensor]] = [[] for _ in range(num_layers)]
+    v_hist: list[list[torch.Tensor]] = [[] for _ in range(num_layers)]
+
+    for l_idx in range(num_layers):
+        for b, sl in enumerate(init_lens):
+            kb = torch.randn((sl, num_kv_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+            vb = torch.randn((sl, num_kv_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+            cache.append_layer_kv(l_idx, kb, vb, batch_idx=b)
+            k_hist[l_idx].append(kb)
+            v_hist[l_idx].append(vb)
+
+    # Capture multi-layer CUDAGraph once before streaming decode steps
+    runner = cache.capture_decode_graph(num_splits=4)
+
+    q_init = torch.randn((batch_size, num_q_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+    graph_outs = [t.clone() for t in runner.replay(q_init)]
+    for l_idx in range(num_layers):
+        eager_out = cache.decode_layer(l_idx, q_init, num_splits=4)
+        assert torch.equal(graph_outs[l_idx], eager_out)
+
+    # Stream 20 batched decode steps (crossing 16-token boundaries & demoting FP8->FP4 pages!)
+    # without recapturing the CUDA Graph
+    for _ in range(20):
+        for l_idx in range(num_layers):
+            kn = torch.randn((batch_size, num_kv_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+            vn = torch.randn((batch_size, num_kv_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+            cache.append_layer_batch_kv(l_idx, kn, vn)
+            for b in range(batch_size):
+                k_hist[l_idx][b] = torch.cat([k_hist[l_idx][b], kn[b : b + 1]], dim=0)
+                v_hist[l_idx][b] = torch.cat([v_hist[l_idx][b], vn[b : b + 1]], dim=0)
+
+    q_after = torch.randn((batch_size, num_q_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+    graph_outs_after = [t.clone() for t in runner.replay(q_after)]
+
+    for l_idx in range(num_layers):
+        eager_after = cache.decode_layer(l_idx, q_after, num_splits=4)
+        assert torch.equal(graph_outs_after[l_idx], eager_after)
+        for b in range(batch_size):
+            ref_b = F.scaled_dot_product_attention(
+                q_after[b : b + 1].unsqueeze(2),
+                k_hist[l_idx][b].permute(1, 0, 2).unsqueeze(0),
+                v_hist[l_idx][b].permute(1, 0, 2).unsqueeze(0),
+                enable_gqa=True,
+            ).squeeze(2).squeeze(0)
+            cos = F.cosine_similarity(
+                graph_outs_after[l_idx][b].float().flatten(), ref_b.float().flatten(), dim=0
+            ).item()
+            assert cos > 0.990, f"Batch item {b} layer {l_idx} cosine {cos} <= 0.990"
+
+
+@requires_sm89
+def test_vllm_strided_ragged_chunked_prefill_and_spec_registration() -> None:
+    torch.manual_seed(777)
+    num_blocks = 32
+    num_q_heads = 16
+    num_kv_heads = 8
+    num_fp8_rings = 4
+    scale = 1.0 / math.sqrt(HEAD_DIM)
+
+    # Simulate vLLM V1 unified uint8 KV tensor [num_blocks, num_kv_heads * 2312]
+    kv_tensor = torch.zeros((num_blocks, num_kv_heads * FP4_WIRE_BYTES_PER_PAGE_HEAD), dtype=torch.uint8, device="cuda")
+    k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps = _slice_fp4_soa_views(kv_tensor, num_kv_heads)
+
+    num_fp8_pages = num_fp8_rings * 4
+    k8_d = torch.zeros((num_fp8_pages, num_kv_heads, 2048), dtype=torch.uint8, device="cuda")
+    k8_s = torch.ones((num_fp8_pages, num_kv_heads, PAGE_SIZE), dtype=torch.float32, device="cuda")
+    v8_d = torch.zeros((num_fp8_pages, num_kv_heads, 2048), dtype=torch.uint8, device="cuda")
+    v8_s = torch.ones((num_fp8_pages, num_kv_heads, PAGE_SIZE), dtype=torch.float32, device="cuda")
+    ring_owner = torch.full((num_fp8_pages,), -1, dtype=torch.int32, device="cuda")
+
+    # Simulate non-contiguous QKV-split tensors [T + 2_pad, q_dim + 2*kv_dim] just like vLLM Qwen3Attention!
+    seq0_len = 85
+    seq1_ctx = 64
+    seq1_chunk = 23
+    seq1_total = seq1_ctx + seq1_chunk
+
+    # Step 1: Prefill seq0 (85 tok) + first chunk of seq1 (64 tok) + 2 padded CUDA-Graph dummy tokens (slot = -1)
+    t_step1 = seq0_len + seq1_ctx
+    qkv_step1 = torch.randn((t_step1 + 2, (num_q_heads + 2 * num_kv_heads) * HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+    _, k_s1, v_s1 = qkv_step1.split([num_q_heads * HEAD_DIM, num_kv_heads * HEAD_DIM, num_kv_heads * HEAD_DIM], dim=-1)
+    k_s1 = k_s1.view(-1, num_kv_heads, HEAD_DIM)
+    v_s1 = v_s1.view(-1, num_kv_heads, HEAD_DIM)
+    assert not k_s1.is_contiguous()  # Confirms strided QKV view!
+
+    bt = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
+    bt[0, :6] = torch.tensor([3, 11, 7, 19, 2, 15], dtype=torch.int32)
+    bt[1, :6] = torch.tensor([5, 21, 9, 14, 27, 12], dtype=torch.int32)
+
+    slots1: list[int] = []
+    for t in range(seq0_len):
+        slots1.append(int(bt[0, t // 16].item()) * 16 + (t % 16))
+    for t in range(seq1_ctx):
+        slots1.append(int(bt[1, t // 16].item()) * 16 + (t % 16))
+    slots1.extend([-1, -1])  # PAD_SLOT_ID
+    slot_t1 = torch.tensor(slots1, dtype=torch.int64, device="cuda")
+    qsl1 = torch.tensor([0, seq0_len, t_step1], dtype=torch.int32, device="cuda")
+    sl1 = torch.tensor([seq0_len, seq1_ctx], dtype=torch.int32, device="cuda")
+
+    lib = get_lib()
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    rc = lib.sm89_vllm_reshape_and_cache_bf16(
+        ctypes.c_void_p(k_s1.data_ptr()), int(k_s1.stride(0)),
+        ctypes.c_void_p(v_s1.data_ptr()), int(v_s1.stride(0)),
+        ctypes.c_void_p(0),
+        ctypes.c_void_p(slot_t1.data_ptr()),
+        ctypes.c_void_p(qsl1.data_ptr()),
+        ctypes.c_void_p(sl1.data_ptr()),
+        ctypes.c_void_p(bt.data_ptr()), int(bt.stride(0)), 2,
+        ctypes.c_void_p(k_fp4_d.data_ptr()), ctypes.c_void_p(k_fp4_ms.data_ptr()), ctypes.c_void_p(k_fp4_ps.data_ptr()),
+        ctypes.c_void_p(v_fp4_d.data_ptr()), ctypes.c_void_p(v_fp4_ms.data_ptr()), ctypes.c_void_p(v_fp4_ps.data_ptr()),
+        ctypes.c_void_p(k8_d.data_ptr()), ctypes.c_void_p(k8_s.data_ptr()),
+        ctypes.c_void_p(v8_d.data_ptr()), ctypes.c_void_p(v8_s.data_ptr()),
+        ctypes.c_void_p(ring_owner.data_ptr()),
+        int(slot_t1.numel()), num_kv_heads, num_fp8_rings, 1, 1, stream,
+    )
+    assert rc == 0
+
+    # Step 2: Mixed continuous-batching step!
+    # Req 0 runs 1-token decode (seq_len 85 -> 86); Req 1 runs 23-token chunked prefill (seq_len 64 -> 87)!
+    t_step2 = 1 + seq1_chunk
+    qkv_step2 = torch.randn((t_step2, (num_q_heads + 2 * num_kv_heads) * HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+    q_s2, k_s2, v_s2 = qkv_step2.split([num_q_heads * HEAD_DIM, num_kv_heads * HEAD_DIM, num_kv_heads * HEAD_DIM], dim=-1)
+    q_s2 = q_s2.view(-1, num_q_heads, HEAD_DIM)
+    k_s2 = k_s2.view(-1, num_kv_heads, HEAD_DIM)
+    v_s2 = v_s2.view(-1, num_kv_heads, HEAD_DIM)
+
+    slots2 = [int(bt[0, 85 // 16].item()) * 16 + (85 % 16)]
+    for t in range(seq1_ctx, seq1_total):
+        slots2.append(int(bt[1, t // 16].item()) * 16 + (t % 16))
+    slot_t2 = torch.tensor(slots2, dtype=torch.int64, device="cuda")
+    qsl2 = torch.tensor([0, 1, t_step2], dtype=torch.int32, device="cuda")
+    sl2 = torch.tensor([seq0_len + 1, seq1_total], dtype=torch.int32, device="cuda")
+
+    rc = lib.sm89_vllm_reshape_and_cache_bf16(
+        ctypes.c_void_p(k_s2.data_ptr()), int(k_s2.stride(0)),
+        ctypes.c_void_p(v_s2.data_ptr()), int(v_s2.stride(0)),
+        ctypes.c_void_p(0),
+        ctypes.c_void_p(slot_t2.data_ptr()),
+        ctypes.c_void_p(qsl2.data_ptr()),
+        ctypes.c_void_p(sl2.data_ptr()),
+        ctypes.c_void_p(bt.data_ptr()), int(bt.stride(0)), 2,
+        ctypes.c_void_p(k_fp4_d.data_ptr()), ctypes.c_void_p(k_fp4_ms.data_ptr()), ctypes.c_void_p(k_fp4_ps.data_ptr()),
+        ctypes.c_void_p(v_fp4_d.data_ptr()), ctypes.c_void_p(v_fp4_ms.data_ptr()), ctypes.c_void_p(v_fp4_ps.data_ptr()),
+        ctypes.c_void_p(k8_d.data_ptr()), ctypes.c_void_p(k8_s.data_ptr()),
+        ctypes.c_void_p(v8_d.data_ptr()), ctypes.c_void_p(v8_s.data_ptr()),
+        ctypes.c_void_p(ring_owner.data_ptr()),
+        int(slot_t2.numel()), num_kv_heads, num_fp8_rings, 1, 1, stream,
+    )
+    assert rc == 0
+
+    ws_o = torch.empty((t_step2, num_q_heads, 4, HEAD_DIM), dtype=torch.float32, device="cuda")
+    ws_ml = torch.empty((t_step2, num_q_heads, 4, 2), dtype=torch.float32, device="cuda")
+    out_s2 = torch.empty((t_step2, num_q_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+
+    rc = lib.sm89_vllm_paged_attention_bf16(
+        ctypes.c_void_p(q_s2.data_ptr()), int(q_s2.stride(0)),
+        ctypes.c_void_p(0),
+        ctypes.c_void_p(bt.data_ptr()), int(bt.stride(0)),
+        ctypes.c_void_p(sl2.data_ptr()),
+        ctypes.c_void_p(qsl2.data_ptr()),
+        ctypes.c_void_p(k_fp4_d.data_ptr()), ctypes.c_void_p(k_fp4_ms.data_ptr()), ctypes.c_void_p(k_fp4_ps.data_ptr()),
+        ctypes.c_void_p(v_fp4_d.data_ptr()), ctypes.c_void_p(v_fp4_ms.data_ptr()), ctypes.c_void_p(v_fp4_ps.data_ptr()),
+        ctypes.c_void_p(k8_d.data_ptr()), ctypes.c_void_p(k8_s.data_ptr()),
+        ctypes.c_void_p(v8_d.data_ptr()), ctypes.c_void_p(v8_s.data_ptr()),
+        ctypes.c_void_p(ring_owner.data_ptr()),
+        ctypes.c_void_p(ws_o.data_ptr()), ctypes.c_void_p(ws_ml.data_ptr()),
+        ctypes.c_void_p(out_s2.data_ptr()), int(out_s2.stride(0)),
+        t_step2, 2, num_q_heads, num_kv_heads, 4, num_fp8_rings, scale, 1, 1, stream,
+    )
+    assert rc == 0
+
+    # Verify Req 0 decode token against exact SDPA
+    k0_full = torch.cat([k_s1[:seq0_len], k_s2[:1]], dim=0)
+    v0_full = torch.cat([v_s1[:seq0_len], v_s2[:1]], dim=0)
+    ref0 = F.scaled_dot_product_attention(
+        q_s2[:1].permute(1, 0, 2).unsqueeze(0),
+        k0_full.permute(1, 0, 2).unsqueeze(0),
+        v0_full.permute(1, 0, 2).unsqueeze(0),
+        enable_gqa=True,
+    ).squeeze(0).permute(1, 0, 2)
+    cos0 = F.cosine_similarity(out_s2[:1].float().flatten(), ref0.float().flatten(), dim=0).item()
+    assert cos0 > 0.992, f"Mixed batch decode req0 cosine {cos0} <= 0.992"
+
+    # Verify Req 1 causal chunked-prefill tokens (attending over 64 cached + 23 new causal tokens!)
+    k1_full = torch.cat([k_s1[seq0_len:t_step1], k_s2[1:]], dim=0)
+    v1_full = torch.cat([v_s1[seq0_len:t_step1], v_s2[1:]], dim=0)
+    for q_off in range(seq1_chunk):
+        causal_len = seq1_ctx + q_off + 1
+        ref1_tok = F.scaled_dot_product_attention(
+            q_s2[1 + q_off : 2 + q_off].permute(1, 0, 2).unsqueeze(0),
+            k1_full[:causal_len].permute(1, 0, 2).unsqueeze(0),
+            v1_full[:causal_len].permute(1, 0, 2).unsqueeze(0),
+            enable_gqa=True,
+        ).squeeze(0).permute(1, 0, 2)
+        cos1 = F.cosine_similarity(out_s2[1 + q_off : 2 + q_off].float().flatten(), ref1_tok.float().flatten(), dim=0).item()
+        assert cos1 > 0.991, f"Chunked prefill token {q_off} cosine {cos1} <= 0.991"
+
+    if _has_vllm():
+        backend_cls = install_vllm_allotrope_backend(policy="dovetail_sm89", force_inprocess_v1=False)
+        try:
+            from sm89_fp4kv.vllm_backend import AllotropeFP4AttentionSpec
+            spec = AllotropeFP4AttentionSpec(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.uint8)
+            bf16_block_bytes = 2 * 16 * 8 * 128 * 2
+            assert spec.page_size_bytes == 8 * 2312  # 18,496 B vs 65,536 B
+            assert round(bf16_block_bytes / spec.page_size_bytes, 2) == 3.54
+            assert backend_cls.get_kv_cache_shape(100, 16, 8, 128) == (100, 18496)
+        finally:
+            uninstall_vllm_allotrope_backend()
+
+
+@requires_sm89
 def test_pd_wire_pack_and_disjoint_unpack_is_bitwise_exact() -> None:
     torch.manual_seed(2026)
     num_q_heads = 16
@@ -231,7 +468,6 @@ def test_pd_wire_pack_and_disjoint_unpack_is_bitwise_exact() -> None:
 
     prod = AllotropeMixedPrecisionKVCache(2, num_kv_heads, num_q_heads, "dovetail_sm89", 256, shuffle_pages=True)
     cons = AllotropeMixedPrecisionKVCache(2, num_kv_heads, num_q_heads, "dovetail_sm89", 256, shuffle_pages=True)
-    # Pop one dummy page on consumer so physical page IDs are guaranteed disjoint from producer
     cons.layers[0]._alloc_vpt_page(want_fp8=False)
     cons.layers[0]._alloc_vpt_page(want_fp8=True)
 
