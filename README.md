@@ -4,7 +4,7 @@
 
 Widely deployed inference GPUs such as NVIDIA L20, L40S, RTX 4090/4080 (`Ada SM89`) and H20/H100 (`Hopper SM90`) ship with native FP8 Tensor Cores, not Blackwell hardware FP4 Tensor Cores. This repository implements **Allotrope-SM89**, a 4-bit (`E2M1`) mixed-precision paged KV cache engine and pluggable `vLLM V1` (`0.11+`) `AttentionBackend` that unpacks 4-bit KV pages in registers directly into 100% full-`K=32` `SM89` FP8 Tensor-Core `mma.sync` instructions, shrinking KV page footprint by `3.54x` vs. BF16 (`1.83x` vs. FP8) while reaching `350.3 GB/s` physical GDDR6 bandwidth (`1,240.7 GB/s` BF16-equivalent) on an `RTX 4080 Laptop 12 GiB` GPU.
 
-The kernel and memory architecture build on two December 2026 serving designs—[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) for outlier-smoothed `FP4 -> FP8` Tensor-Core execution and [Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) for unpadded dual-tier slab pools with live GPU `FP8 -> FP4` page demotion—extended here with 4-warp `cp.async` double buffering, zero-division `E4M3` micro-scale ratio LUTs, race-free page-grouped KV writers, `batch >= 1` 28-layer `torch.cuda.CUDAGraph` capture, `vLLM V1` block allocator integration, and **Phase 2 cross-tier host-pinned compressed page swapping + mathematically lossless self-speculative BF16 verification across PCIe**.
+The kernel and memory architecture build on December 2026 serving and KV-offloading designs—[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) for outlier-smoothed `FP4 -> FP8` Tensor-Core execution, [Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) for unpadded dual-tier slab pools with live GPU `FP8 -> FP4` page demotion, [SealKV (`arXiv:2612.02036`)](https://arxiv.org/abs/2612.02036) for immutable sealed-page quantization, and [PanoSpec (`arXiv:2612.42594`)](https://arxiv.org/abs/2612.42594) for using in-VRAM quantized draft KV as a side-information prior during cross-PCIe verification—extended here with 4-warp `cp.async` double buffering, zero-division `E4M3` micro-scale ratio LUTs, race-free page-grouped KV writers, `batch >= 1` 28-layer `torch.cuda.CUDAGraph` capture, `16 B`-aligned `2,320 B/page-head` `vLLM V1` AoSoA block integration with ABA-safe epoch cookies, and **Phase 2–3 dual-mode sealed host-pinned residual bit-planes (`8.00 bpe` fixed-width Voronoi & `9.82 bpe` zero-index warp-ballot bit-exact BF16) unlocking `128K` context on a single `12 GiB` GPU**.
 
 ![28-layer paged decode latency and full-K32 Tensor-Core effective bandwidth on RTX 4080 SM89](assets/sm89_decode_scaling.svg)
 
@@ -51,7 +51,7 @@ In-place device metadata updates (`_bt_gpu.copy_()`, `_seqlens_gpu.copy_()`) kee
 | Vanilla BF16 (FlashAttention) | `65,536 B` | `3,679` | `58,864` | `3.59` / `1.80` | `754.4 tok/s` | Cannot co-reside (`max 4` resident -> 2 waves, `13.74 s`, `6/6` needles) |
 | **Allotrope-SM89 (`dovetail_sm89`)** | **`18,496 B`** | **`12,802`** | **`204,832` (`3.48x`)** | **`12.50` / `6.25`** | **`746.6 tok/s` (`0.99x`)** | **All `6` co-resident in 1 wave** (`42%` pool used, `15.03 s` incl. `86K`-tok prefill quant, `6/6` needles) |
 
-*Net engine KV token capacity increases by `3.48x` (`+145,968` tokens) rather than `3.54x` because `AllotropeSM89AttentionImpl` pre-allocates 32 per-layer GPU FP8 Sink + Recent-48 ring slots (`~112 MiB` across 28 layers) prior to `vLLM`'s memory profiling pass.*
+*Net engine KV token capacity increases by `3.48x` (`+145,968` tokens) rather than `3.54x` because `AllotropeSM89AttentionImpl` pre-allocates 32 per-layer GPU FP8 Sink + Recent-48 ring slots (`~112 MiB` across 28 layers) prior to `vLLM`'s memory profiling pass. In Phase 3, `vllm_backend.py` further upgrades the block layout from `2,312 B` SoA (`18,496 B/block`) to **`2,320 B/page-head` (`145 × 16 B = 18,560 B/block`, `3.53x`) Block-Local AoSoA** with a per-`(block_id, kv_head)` monotonic `uint32_t` `ring_cookie` and compute-stream-fenced `vllm_swap_blocks_fenced`, preserving `16 B` `cp.async` alignment at all tensor-parallel (`TP`) degrees while supporting zero-pack `ops.swap_blocks` without stale FP8 ring ABA aliasing.*
 
 ### 4. `Qwen3-1.7B` Thousand-Token Quality Gate (`3,840` KL/PPL Tokens/Policy + RULER + Multi-Step Reasoning)
 
@@ -113,6 +113,48 @@ Measured using GPU scatter/gather page packing (`sm89_pd_pack_pages` / `sm89_pd_
 
 - **Exact cross-$\gamma$ consistency & over-drafting boundary**: Across all 9 `(length, workload)` pairs, $\gamma \in \{4, 8, 12, 16\}$ produce `100%` identical greedy token trajectories (`cross_gamma_100pct_identical = true`). On `64K` `YaRN`-extrapolated open-ended code continuation where $\mathbb{E}[\tau]$ drops to `2.56–2.91`, fixing $\gamma = 16$ wastes `12` in-VRAM draft steps per round (`380.89 ms/tok`, `0.76x` vs. lossy FP8), whereas `AdaptiveGammaController` throttles down to $\gamma = 4$ (`282.28 ms/tok`, `2.00x` vs. fair BF16 and `1.02x` vs. lossy FP8).
 
+### 7. Phase 3: Dual-Mode Sealed Residual Bit-Planes, Zero-Sync 28-Layer `CUDAGraph` Self-Drafting & `128K` Single-GPU Unlock
+
+Phase 2 still re-streams `16.0 bits/elem` full BF16 KV across PCIe during verification and runs its 28-layer self-drafter eagerly in Python. Concurrent work [PanoSpec (`arXiv:2612.42594`, Dec 2026)](https://arxiv.org/abs/2612.42594) independently formulated `Draft-as-Prior` speculative offloading—using the GPU-resident 4-bit draft cache as side information and inferring variable-width interval short codes to cut verification traffic (`1.37x–1.56x` throughput gain over speculative baselines). Phase 3 (`SealedResidualHostVerifier` + `AllotropeFullModelDraftGraph` in `src/sm89_fp4kv/cross_tier.py` and `csrc/sm89_fp4kv_kernels.cu`) targets `Ada SM89` (`12 GiB` VRAM, `13.2 GB/s` PCIe Gen4) with a fixed-stride hardware-aligned design:
+
+1. **Zero-Host-Sync 28-Layer Full-Model `CUDAGraph` Self-Drafter (`AllotropeFullModelDraftGraph`)**: Captures all 28 `Qwen3-1.7B` decoder layers (RMSNorm, QKV/QK-Norm, RoPE, `sm89_append_decode_kv_batch_bf16`, Split-K FP8-TC 4-bit paged attention, SwiGLU MLP, LM head, and greedy self-feed) into one CUDA Graph using temporary scratch-page capture isolation and pre-reserved draft FP8 pages (no irreversible `FP8 -> FP4` demotion before target verification), cutting in-VRAM 4-bit draft step time by **`2.08x–2.28x`** (`28.43 -> 13.16 ms` at `16K`, `31.79 -> 15.06 ms` at `32K`, `39.72 -> 17.43 ms` at `64K`, `50.10 -> 24.05 ms` at `128K`).
+2. **Sealed-Page Dual-Mode Host Residual Codecs (`1` warp per `(page, kv_head)`, `0` shared memory)**: Keeps `16` Sink + `<= 48` Recent tokens in exact GPU BF16 (`~7 MiB`, `0` PCIe bytes) and seals full 16-token body pages once directly from exact BF16 (`0` `BF16 -> FP8 -> FP4` double quantization, aligned with [SealKV (`arXiv:2612.02036`)](https://arxiv.org/abs/2612.02036)) into GPU FP4 slabs plus one of two host-pinned residual representations (audited across **`1,879,048,192` (`1.88B`)** real `32K` `Qwen3-1.7B` BF16 scalars in [`results/sm89_phase3_residual_spec.json`](results/sm89_phase3_residual_spec.json)):
+   - **Mode B — `bitexact_sentinel` (`9.818 bpe = 1.630x` vs. BF16, vs. [LoomKV (`arXiv:2611.32954`)](https://arxiv.org/abs/2611.32954) `11.34 bpe` standalone lossless)**: Encodes signed IEEE BF16 ULP deltas in `int8` `[-127, +127]` with `-128` (`0x80`) as an in-band escape sentinel and warp `__ballot_sync` / `__popc` prefix offsets into a packed `uint16_t` escape slab (**`0` index bits**, `11.317%` escape rate), achieving **`1,879,048,192 / 1,879,048,192` (`100.0000%`, `0` bit mismatches)** bitwise-exact BF16 reconstruction at **`25.55 ms` / 28 layers (`146.78 GB/s` BF16-equiv)**.
+   - **Mode A — `voronoi_8bpe` (`8.000 bpe = 2.000x` fixed `4,096 B/page-head`, `0` scale/offset bytes)**: Normalizes each Hadamard-rotated residual across its exact `E2M1 × (pscale · mscale)` Voronoi cell into a branchless `uint8` (`rel_L2 = 0.000173`, `89.24%` exact `0-ULP`, `96.22%` `<= 1-ULP`, `35.79 ms` / `104.80 GB/s` BF16-equiv), halving host-pinned DRAM to **`7.00 GiB` at `128K`**.
+
+#### 7a. Empirical Amdahl's Law Speedup Decomposition (`32,768` Context, `code_continuation`, `64` Decoded Tokens)
+
+To avoid conflating speculative PCIe amortization with residual coding gains, the total speedup over non-speculative `16.0 bpe` host-pinned BF16 streaming is decomposed step-by-step on the exact same `32K` prompt:
+
+| Ablation Rung (`32,768` Tokens, `RTX 4080 Laptop 12 GiB`) | Host Payload (`bpe`) | Mean $\mathbb{E}[\tau]$ | End-to-End Latency (`ms/tok`) | Marginal Speedup over Previous Rung | Cumulative Speedup vs. Rung 0 |
+|---|---:|---:|---:|---:|---:|
+| **Rung 0**: Fair Async Double-Buffered Pinned BF16 ($Q=1$, no speculation) | `16.00` | `1.00` | `284.55 ms` (`13.21 GB/s`) | `1.00x` | `1.00x` |
+| **Rung 1**: + Speculative PCIe Amortization (`Eager` 4-bit Draft + `16.00 bpe` BF16 Verify, $\gamma=12$) | `16.00` | `10.67` | `63.13 ms` | **`4.51x`** *(speculative amortization)* | `4.51x` |
+| **Rung 2**: + Zero-Sync 28-Layer `CUDAGraph` Self-Drafter (`31.79 -> 15.06 ms/step`, $\gamma=12$) | `16.00` | `10.67` | `42.69 ms` | **`1.48x`** *(28-layer CUDAGraph draft)* | `6.67x` |
+| **Rung 3a**: + `bitexact_sentinel` Residual + `64-tok` GPU BF16 Window ($\gamma=12$, 100% Bit-Exact) | `9.82` | `9.14` | **`37.03 ms`** | **`1.15x`** *(on Code; `1.25x–1.31x` on Hex/CoT)* | `7.69x` |
+| **Rung 3b**: + `voronoi_8bpe` Fixed-Width Residual ($\gamma=12$, `65/65` token match vs. bit-exact) | `8.00` | `12.80` | **`25.85 ms`** | **`1.65x`** *(vs. Rung 2 `16.0 bpe`)* | `11.01x` |
+| **Rung 3c**: + `voronoi_8bpe` Fixed-Width Residual (`AdaptiveGamma`, `65/65` token match) | `8.00` | `16.00` | **`23.53 ms`** | **`1.81x`** *(vs. Rung 2; `1.08x` of In-VRAM BF16 `21.69 ms`)* | `12.10x` |
+
+*Note: Isolated from speculative amortization (`4.51x`) and 28-layer `CUDAGraph` drafting (`1.48x`), the residual bit-plane codecs contribute a **`1.15x–1.81x` marginal end-to-end speedup** over `16.0 bpe` `CUDAGraph` speculative verification—closely matching `PanoSpec`'s reported `1.37x–1.56x` (`37.5%–55.9%`) marginal gain.*
+
+#### 7b. `16K`–`128K` End-to-End Matrix & Fair In-VRAM `28-Layer CUDAGraph` Comparison (`64` Decoded Tokens at `16K–64K`, `48` at `128K`)
+
+| Context (`YaRN` at `64K/128K`) | In-VRAM BF16 `CUDAGraph` (`VRAM`) | Fair Pinned BF16 / FP8 $Q=1$ | Workload | `bitexact_sentinel` ($\gamma=12$, `~9.82 bpe`) | `voronoi_8bpe` ($\gamma=12$ / `Adaptive`, `8.00 bpe`) | Voronoi Match vs. Bit-Exact & Peak VRAM |
+|---|---:|---:|---|---:|---:|---|
+| **`16,384`** | `16.43 ms`<br>(`5,870 MiB`) | `143.34 ms` /<br>`74.63 ms` | Code<br>Hex Multi-Needle<br>Carry CoT | `28.14 ms` ($\tau=8.0$)<br>`23.98 ms` ($\tau=10.7$)<br>`19.98 ms` ($\tau=12.8$) | `23.78` / `28.40 ms`<br>`21.93` / `24.38 ms`<br>`18.57` / **`17.61 ms`** | `63/65` (`96.9%`)<br>`65/65` (`100%`)<br>`65/65` (`100%`), `4,085 MiB` |
+| **`32,768`** | `21.69 ms`<br>(`8,369 MiB`) | `284.55 ms` /<br>`145.81 ms` | Code ($T=0.6$: `44.24 ms`)<br>Hex Multi-Needle<br>Carry CoT | `37.03 ms` ($\tau=9.1$)<br>`34.15 ms` ($\tau=10.7$)<br>`32.73 ms` ($\tau=10.7$) | `25.85` / **`23.53 ms`**<br>`29.38` / **`23.61 ms`**<br>`28.25` / **`26.14 ms`** | **`65/65` (`100%`)**<br>**`65/65` (`100%`)**<br>**`65/65` (`100%`)**, `4,792 MiB` |
+| **`65,536`**<br>(`YaRN 2.0`) | `36.59 ms`<br>(`10,462 MiB`) | `566.56 ms` /<br>`289.49 ms` | Code *(open-ended)*<br>Hex Multi-Needle<br>Carry CoT | **`53.74 ms`** ($\tau=10.7$)<br>`45.28 ms` ($\tau=12.8$)<br>`45.03 ms` ($\tau=12.8$) | `60.07` / `64.32 ms`<br>**`39.93`** / `40.25 ms`<br>`40.60` / **`35.14 ms`** | `2/65` (`3.1%`, branches at tok 2)*<br>**`65/65` (`100%`)**<br>**`65/65` (`100%`)**, `6,164–6,278 MiB` |
+| **`131,072`**<br>(`YaRN 4.0`) | **OOM**<br>(`17.6 GiB > 12 GiB`) | **Pinned Cap*** /<br>`577.00 ms` (`7.0 GiB`) | Code ($\gamma=16$ / `Adap`)<br>Hex Multi-Needle ($\gamma=12$ / `Adap`) | *(Exceeds single-run `8 GiB` reserve)* | **`74.74`** / `117.53 ms` (`4.9x–7.7x` vs. FP8)<br>**`107.33`** / `130.60 ms` (`4.4x–5.4x` vs. FP8) | Unlocks `128K` in **`7.00 GiB` pinned + `8,956 MiB` VRAM** |
+
+*\*Honest `64K` & `128K` boundaries: (1) On `64K` `YaRN 2.0` open-ended `code_continuation`, top-1 and top-2 logits at step 2 differ by `~1` BF16 ULP, causing quasi-lossless `voronoi_8bpe` (`rel_L2 = 0.000173`) to branch onto an alternate continuation (`2/65` match, `60.07 ms/tok`), whereas `bitexact_sentinel` preserves `100%` bitwise BF16 identity and runs faster (`53.74 ms/tok`, `10.54x` vs. pinned BF16) due to higher $\mathbb{E}[\tau] = 10.67$. (2) At `131,072` tokens on `32 GiB` WSL2, `16.0 bpe` pinned BF16 requires `14.00 GiB` unswappable RAM (blocked by the live `MemAvailable - 8 GiB` watermark; analytical `13.28 GB/s` bound `1,132 ms/tok`), whereas `voronoi_8bpe` fits in `7.00 GiB` pinned RAM.*
+
+#### 7c. Shared-Prefix `B=4` Two-Term LSE Verification & Honest Dual-Regime `Tool-Wait` Bandwidth Accounting (`32K`)
+
+- **Single-PCIe-Sweep Shared-Prefix `B=4` Verification (`two_term_shared_prefix_attention`)**: On a `32,768`-token prefix with `B=4` candidate branches × `Q=13` tokens (`52` tokens total, targeting single-workstation Best-of-$N$ / local tree search), fusing one unmasked `52`-query `flash_attn_varlen_func(..., return_softmax_lse=True)` pass over streamed prefix residuals with causal branch-local attention cuts `4x` sequential verification from `594.4 -> 147.3 ms` (**`4.04x`**, `1.75 GiB` H2D) in `voronoi_8bpe` and `715.7 -> 176.0 ms` (**`4.07x`**, `2.14 GiB` H2D, `0` prefix KV duplication, `4.91 GiB` peak VRAM) in `bitexact_sentinel`.
+- **Coding Agent `Tool-Wait` (`32K` Repo + `256`-tok `pytest` Output, `0.0%` 3-Turn Drift vs. `4,999 ms` Full Re-Prefill)**:
+  - **Regime A — `FP4-Resident Tool-Wait` (Target Sweet Spot)**: Retains `4.52 bpe` (`1.01 GiB`) compressed draft slabs in GPU VRAM during `Tool-Wait` (`3.53x` higher paused-agent concurrency than BF16). On `256`-tok tool return, wake-up transfers **`0.00 bpe` FP4 swap-in** + **`1x` residual verification sweep (`8.00 / 9.80 bpe`)**, resuming in **`196.4–204.3 ms` TTFT** (`24.5x–25.5x` faster than re-prefill) followed by `29.7 ms/tok` bit-exact decoding.
+  - **Regime B — `Cold-Evicted Tool-Wait` (Honest Scope Boundary)**: If `4.52 bpe` FP4 pages are also evicted from GPU VRAM during `Tool-Wait`, lossless suffix prefill must reload `4.52 bpe` FP4 (`86.2–87.0 ms`) **plus** stream `8.00 / 9.80 bpe` residuals = **`12.52–14.33 bpe` total cold-wake PCIe transfer** (`282.2–287.1 ms` TTFT). On `80 GiB` server GPUs where full BF16 fits in HBM after wake-up, standalone lossless swap-in ([LoomKV](https://arxiv.org/abs/2611.32954) `11.34 bpe`) transfers fewer wake-up bytes and runs subsequent decode entirely in HBM (`0` PCIe sweeps); accordingly, Phase 3 is designed specifically for **VRAM-oversubscribed single-GPU long context (`64K–128K` on `12–24 GiB` `SM89`)** and **Regime A FP4-resident multi-agent concurrency**.
+
 ---
 
 ## Architecture & Kernel Mechanics
@@ -142,18 +184,18 @@ flowchart LR
 - **Sub-`3K` crossover vs. Fair FP8**: At `2,048` tokens (`batch = 1`, `64.9 MiB` KV), 28-layer CUDAGraph decode is `2.05x` faster than BF16 SDPA (`0.521` vs. `1.071 ms`), but `25 us` (`5%`) slower than Fair Full-K32 FP8 (`0.496 ms`) because `65 MiB` does not yet saturate GDDR6 bandwidth enough to amortize `PRMT` + $H_{32}$; `Allotrope-SM89` overtakes Fair FP8 from `4,096` tokens (`1.09x`) up to `131,072` tokens (`1.71x`).
 - **Prefill quantization & large chunked-prefill slices**: `AllotropeSM89AttentionImpl` dispatches uncached fresh prefill (including mixed continuous-batching steps with a fresh-prefill tail) to `flash_attn_varlen_func` while writing compressed KV pages via `sm89_vllm_reshape_and_cache_bf16`. Continuation chunks with `num_computed_tokens > 0` currently execute on the single-query-per-CTA Split-K kernel rather than a `tile_Q = 64` Flash-Decoding/Prefill kernel; fusing $H_{32}$ + `E2M1` packing into a tiled prefill epilogue is deferred.
 - **Bounded `num_fp8_rings` in `vLLM V1`**: The `vLLM V1` backend hashes active requests onto `num_fp8_rings` (default `32` rings = `128` FP8 pages/layer) alongside write-through FP4 slabs; if more than 32 concurrent active sequences collide on a ring slot, the evicted slot falls back cleanly to its write-through FP4 body page.
-- **Phase 3 boundaries**: While **Phase 2** (`src/sm89_fp4kv/cross_tier.py`) implements live `MemAvailable`-guarded async host-pinned compressed page swapping and cross-tier lossless BF16 self-speculative verification, NVMe direct I/O tiers, L2 content-hash prefix deduplication across compressed slabs, sparse top-K page selection, and multi-node RDMA NIC transport (`Phase 3`) remain future work.
+- **Hardware, model, and future-tier boundaries**: All benchmarks are measured on a single `Ada SM89` GPU (`RTX 4080 Laptop 12 GiB`, `13.2 GB/s` PCIe Gen4) with dense GQA `Qwen3-1.7B` (`head_dim = 128`). Scaling residual escape rates across `8B–70B` dense checkpoints, adapting to `Hopper SM90` (`WGMMA`/`TMA` + PCIe Gen5 `~55 GB/s`) or low-rank/sparse MLA/CSA2 KV architectures, and adding NVMe direct I/O tiers, L2 content-hash prefix deduplication, or multi-node RDMA NIC transport remain future work.
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Build C++17 / CUDA SM89 shared library and run 5/5 C++/CUDA unit tests
-#    (exhaustive 65,536-state PRMT check + 0xFF NaN dirty-VRAM partial-page race/overflow test + vLLM C ABI test)
+# 1. Build C++17 / CUDA SM89 shared library and run 9/9 C++/CUDA unit tests
+#    (exhaustive PRMT check + 0xFF NaN dirty-VRAM race test + 2320B AoSoA cookie test + dual residual codecs + subnormal rcp.ftz NaN guard)
 make all test ARCH=sm_89
 
-# 2. Run Python + CUDAGraph + vLLM V1 contract tests and public-tree hygiene check
+# 2. Run 17/17 Python + CUDAGraph + vLLM V1 + Phase 2/3 cross-tier contract tests and public-tree hygiene check
 pip install -e ".[dev]"
 pytest -q
 python3 tools/check_public_tree.py
@@ -172,4 +214,4 @@ print(llm.generate(["Explain virtual page tables in two sentences."], SamplingPa
 sm89-fp4kv-bench --fresh --model /path/to/Qwen3-1.7B --output results/sm89_rtx4080_qwen3_17b.json
 ```
 
-Raw sanitized measurements live in [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json) and [`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json). Licensed under [MIT](LICENSE).
+Raw sanitized measurements live in [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json), [`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json), and [`results/sm89_phase3_residual_spec.json`](results/sm89_phase3_residual_spec.json). Licensed under [MIT](LICENSE).

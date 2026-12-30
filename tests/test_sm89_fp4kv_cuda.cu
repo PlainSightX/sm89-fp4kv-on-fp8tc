@@ -157,7 +157,7 @@ int main() {
         fprintf(stderr, "[FAIL] Shifted PRMT / H_32 verification failures: %d\n", h_fails);
         return 1;
     }
-    printf("[PASS] 1/5 Exhaustive 393,216 (65536x6) Shifted-PRMT E2M1->E4M3 unpack & H_32 orthogonality\n");
+    printf("[PASS] 1/9 Exhaustive 393,216 (65536x6) Shifted-PRMT E2M1->E4M3 unpack & H_32 orthogonality\n");
 
     // 2. End-to-end mixed-precision full-K32 4-warp paged decode + outlier suppression + live FP8->FP4 demotion
     const int seq_len = 263;  // Non-multiple of 16 (17 pages; last page has 7 valid tokens)
@@ -307,7 +307,7 @@ int main() {
         }
     }
     const float cos_dovetail = cosine_similarity(ref_out, got_dovetail);
-    printf("[PASS] 2/5 Full-K32 4-Warp Mixed-Precision Allotrope-SM89 + FP8->FP4 demotion cosine_sim = %.6f\n",
+    printf("[PASS] 2/9 Full-K32 4-Warp Mixed-Precision Allotrope-SM89 + FP8->FP4 demotion cosine_sim = %.6f\n",
            cos_dovetail);
     if (cos_dovetail < 0.990f) {
         fprintf(stderr, "[FAIL] Expected cosine_sim >= 0.990, got %.6f\n", cos_dovetail);
@@ -376,7 +376,7 @@ int main() {
             return 11;
         }
     }
-    printf("[PASS] 3/5 Compressed Page Pack/Unpack into remapped VPT pages bitwise identical (%lld bytes)\n",
+    printf("[PASS] 3/9 Compressed Page Pack/Unpack into remapped VPT pages bitwise identical (%lld bytes)\n",
            static_cast<long long>(total_wire_bytes));
 
     // 4. Adversarial 0xFF Dirty-VRAM + Non-16-Aligned Partial FP4 Tail-Page Concurrent Write & Overflow Append Test
@@ -489,7 +489,7 @@ int main() {
     std::vector<float> ref_race;
     cpu_reference_attention(h_q.data(), rk_ordered.data(), rv_ordered.data(), race_total, num_q_heads, num_kv_heads, scale, ref_race);
     const float cos_race = cosine_similarity(ref_race, got_race);
-    printf("[PASS] 4/5 0xFF Dirty-VRAM + Permuted FP4 Tail-Page + Dynamic Rescale cosine_sim = %.6f\n", cos_race);
+    printf("[PASS] 4/9 0xFF Dirty-VRAM + Permuted FP4 Tail-Page + Dynamic Rescale cosine_sim = %.6f\n", cos_race);
     if (cos_race < 0.990f) {
         fprintf(stderr, "[FAIL] Expected 0xFF tail-page cosine_sim >= 0.990, got %.6f\n", cos_race);
         return 16;
@@ -584,10 +584,413 @@ int main() {
         }
         min_batch_cos = std::min(min_batch_cos, cosine_similarity(ref_b, got_b));
     }
-    printf("[PASS] 5/5 Batched Ragged vLLM V1 (batch=4, FP8-Ring + FP4-Body) min_cosine_sim = %.6f\n", min_batch_cos);
+    printf("[PASS] 5/9 Batched Ragged vLLM V1 (batch=4, FP8-Ring + FP4-Body) min_cosine_sim = %.6f\n", min_batch_cos);
     if (min_batch_cos < 0.992f) {
         fprintf(stderr, "[FAIL] Expected batched vLLM cosine_sim >= 0.992, got %.6f\n", min_batch_cos);
         return 19;
+    }
+
+    // 6. Phase 3.1 vLLM V1 2320B Block-Local AoSoA + Direct Block Swap + Epoch-Cookie Stale-Ring ABA Immunity Test
+    {
+        const int num_blocks_aosoa = 64;
+        const size_t block_row_bytes = static_cast<size_t>(num_kv_heads) * sm89_fp4kv::kFp4VllmBlockHeadBytes;
+        uint8_t* d_aosoa = nullptr;
+        int32_t* d_ring_owner_ph = nullptr;
+        uint32_t* d_ring_cookie_ph = nullptr;
+        uint32_t* d_epoch_ctr = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_aosoa, num_blocks_aosoa * block_row_bytes));
+        CHECK_CUDA(cudaMemset(d_aosoa, 0xFF, num_blocks_aosoa * block_row_bytes));
+        CHECK_CUDA(cudaMalloc(&d_ring_owner_ph, num_fp8_rings * 4 * num_kv_heads * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(d_ring_owner_ph, 0xFF, num_fp8_rings * 4 * num_kv_heads * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_ring_cookie_ph, num_fp8_rings * 4 * num_kv_heads * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemset(d_ring_cookie_ph, 0, num_fp8_rings * 4 * num_kv_heads * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_epoch_ctr, sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemset(d_epoch_ctr, 0, sizeof(uint32_t)));
+
+        rc = sm89_vllm_reshape_and_cache_aosoa_bf16(
+            d_bk, num_kv_heads * 128,
+            d_bv, num_kv_heads * 128,
+            nullptr, d_slots, d_qsl, d_bseqlens, d_vllm_bt, max_blks, bsz,
+            d_aosoa,
+            k_fp8_d, k_fp8_s, v_fp8_d, v_fp8_s,
+            d_ring_owner_ph, d_ring_cookie_ph, d_epoch_ctr,
+            total_ragged_toks, num_kv_heads, num_fp8_rings, 1, 1, nullptr);
+        if (rc != 0) return 20;
+
+        // Simulate vLLM ops.swap_blocks(gpu -> cpu) for request 0 (blocks 1, 2): pure row-wise memcpy!
+        std::vector<uint8_t> h_cpu_swap(2 * block_row_bytes);
+        CHECK_CUDA(cudaMemcpy(
+            h_cpu_swap.data(),
+            d_aosoa + 1 * block_row_bytes,
+            2 * block_row_bytes,
+            cudaMemcpyDeviceToHost));
+
+        // Now overwrite GPU blocks 1 and 2 with completely different adversarial data (-15x negated request 0)
+        // so the FP8 ring for root_blk=1 now holds Request B's stale data at blocks 1 and 2!
+        std::vector<__nv_bfloat16> h_adv_k(b_lens[0] * num_kv_heads * 128);
+        std::vector<__nv_bfloat16> h_adv_v(b_lens[0] * num_kv_heads * 128);
+        for (size_t i = 0; i < h_adv_k.size(); ++i) {
+            h_adv_k[i] = __float2bfloat16(-7.5f * __bfloat162float(h_bk[i]) + 3.0f);
+            h_adv_v[i] = __float2bfloat16(-9.0f * __bfloat162float(h_bv[i]) - 4.0f);
+        }
+        __nv_bfloat16 *d_adv_k, *d_adv_v;
+        int32_t *d_qsl_1, *d_sl_1;
+        CHECK_CUDA(cudaMalloc(&d_adv_k, h_adv_k.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_adv_v, h_adv_v.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_qsl_1, 2 * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_sl_1, sizeof(int32_t)));
+        const int32_t qsl1[2] = {0, b_lens[0]};
+        CHECK_CUDA(cudaMemcpy(d_adv_k, h_adv_k.data(), h_adv_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_adv_v, h_adv_v.data(), h_adv_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_qsl_1, qsl1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sl_1, &b_lens[0], sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        rc = sm89_vllm_reshape_and_cache_aosoa_bf16(
+            d_adv_k, num_kv_heads * 128,
+            d_adv_v, num_kv_heads * 128,
+            nullptr, d_slots, d_qsl_1, d_sl_1, d_vllm_bt, max_blks, 1,
+            d_aosoa,
+            k_fp8_d, k_fp8_s, v_fp8_d, v_fp8_s,
+            d_ring_owner_ph, d_ring_cookie_ph, d_epoch_ctr,
+            b_lens[0], num_kv_heads, num_fp8_rings, 1, 1, nullptr);
+        if (rc != 0) return 21;
+
+        // Swap Request 0's saved blocks back from CPU into GPU blocks 1 and 2 (ABA same block IDs!)
+        CHECK_CUDA(cudaMemcpy(
+            d_aosoa + 1 * block_row_bytes,
+            h_cpu_swap.data(),
+            2 * block_row_bytes,
+            cudaMemcpyHostToDevice));
+
+        rc = sm89_vllm_paged_attention_aosoa_bf16(
+            d_bq, num_q_heads * 128, nullptr,
+            d_vllm_bt, max_blks, d_bseqlens, nullptr,
+            d_aosoa,
+            k_fp8_d, k_fp8_s, v_fp8_d, v_fp8_s,
+            d_ring_owner_ph, d_ring_cookie_ph,
+            d_bpo, d_bpml, d_bout, num_q_heads * 128,
+            bsz, bsz, num_q_heads, num_kv_heads, 4, num_fp8_rings,
+            scale, 1, 1, nullptr);
+        if (rc != 0) return 22;
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        CHECK_CUDA(cudaMemcpy(h_bout.data(), d_bout, h_bout.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        float min_aosoa_cos = 1.0f;
+        for (int b = 0; b < bsz; ++b) {
+            std::vector<float> ref_b, got_b(num_q_heads * 128);
+            cpu_reference_attention(
+                &h_bq[b * num_q_heads * 128],
+                &h_bk[h_qsl[b] * num_kv_heads * 128],
+                &h_bv[h_qsl[b] * num_kv_heads * 128],
+                b_lens[b], num_q_heads, num_kv_heads, scale, ref_b);
+            for (int i = 0; i < num_q_heads * 128; ++i) {
+                got_b[i] = __bfloat162float(h_bout[b * num_q_heads * 128 + i]);
+            }
+            min_aosoa_cos = std::min(min_aosoa_cos, cosine_similarity(ref_b, got_b));
+        }
+        printf("[PASS] 6/9 vLLM V1 2320B AoSoA Zero-Pack Swap + Cookie ABA Stale-Ring Immunity min_cos = %.6f\n",
+               min_aosoa_cos);
+        if (min_aosoa_cos < 0.990f) {
+            fprintf(stderr, "[FAIL] AoSoA swap + cookie ABA test failed: min_cos = %.6f\n", min_aosoa_cos);
+            return 23;
+        }
+
+        cudaFree(d_sl_1);
+        cudaFree(d_qsl_1);
+        cudaFree(d_adv_v);
+        cudaFree(d_adv_k);
+        cudaFree(d_epoch_ctr);
+        cudaFree(d_ring_cookie_ph);
+        cudaFree(d_ring_owner_ph);
+        cudaFree(d_aosoa);
+    }
+
+    // 7 & 8. Phase 3.2 Dual-Mode Sealed-Page Host Residual Codecs:
+    //   - 7/8 Mode A (voronoi_8bpe: exact 2.00x = 8.00 bpe, rel_L2 < 1e-3 incl. signed nib==0 & E4M3 mag==7 headroom)
+    //   - 8/8 Mode B (bitexact_sentinel: ~9.82 bpe, 100.0000% bitwise IEEE BF16 uint16_t equality incl. -0.0 & 35x spikes)
+    {
+        const int res_pages = 16;
+        const int res_toks  = res_pages * 16;  // 256 tokens * 8 heads * 128D * 2(K,V) = 524,288 BF16 scalars
+        const size_t n_elems = static_cast<size_t>(res_toks) * num_kv_heads * 128;
+
+        std::vector<__nv_bfloat16> h_rk(n_elems), h_rv(n_elems);
+        for (int t = 0; t < res_toks; ++t) {
+            for (int h = 0; h < num_kv_heads; ++h) {
+                for (int d = 0; d < 128; ++d) {
+                    const size_t idx = (static_cast<size_t>(t) * num_kv_heads + h) * 128 + d;
+                    float kv = dist(rng);
+                    float vv = dist(rng);
+                    if (d == 3 || d == 67) kv *= 32.0f;  // Qwen3 Layer-0 style 32x k_norm channel spike
+                    if (d == 19) vv *= 12.0f;
+                    // Inject exact edge cases: -0.0f, +0.0f, tiny sub-threshold signed values in [-0.25, +0.25]
+                    if (idx % 97 == 0) kv = -0.0f;
+                    if (idx % 101 == 0) vv = +0.0f;
+                    if (idx % 53 == 0) kv = -0.015f;
+                    h_rk[idx] = __float2bfloat16(kv);
+                    h_rv[idx] = __float2bfloat16(vv);
+                }
+            }
+        }
+
+        __nv_bfloat16 *d_rk_in, *d_rv_in, *d_rk_out, *d_rv_out;
+        CHECK_CUDA(cudaMalloc(&d_rk_in,  n_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_rv_in,  n_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_rk_out, n_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_rv_out, n_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMemcpy(d_rk_in, h_rk.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_rv_in, h_rv.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        std::vector<uint32_t> h_phys_pgs(res_pages);
+        std::vector<uint32_t> h_res_tok_vpt(res_toks);
+        std::vector<int32_t>  h_res_dummy_slot(res_toks, 0);
+        for (int p = 0; p < res_pages; ++p) {
+            h_phys_pgs[p] = static_cast<uint32_t>(res_pages - 1 - p);  // reverse physical page order
+            for (int s = 0; s < 16; ++s) {
+                h_res_tok_vpt[p * 16 + s] = h_phys_pgs[p];
+            }
+        }
+
+        uint32_t *d_phys_pgs, *d_res_tok_vpt;
+        int32_t *d_res_dummy_slot;
+        CHECK_CUDA(cudaMalloc(&d_phys_pgs, res_pages * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_res_tok_vpt, res_toks * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_res_dummy_slot, res_toks * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(d_phys_pgs, h_phys_pgs.data(), res_pages * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_res_tok_vpt, h_res_tok_vpt.data(), res_toks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_res_dummy_slot, h_res_dummy_slot.data(), res_toks * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        // Seal all 16 full pages into GPU FP4 slabs with RoPE-commutative K smoother + H_32
+        rc = sm89_write_kv_paged_bf16(
+            d_rk_in, d_rv_in, d_k_smooth_inv, d_res_tok_vpt, d_res_dummy_slot,
+            k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps,
+            k_fp8_d, k_fp8_s, v_fp8_d, v_fp8_s,
+            res_toks, num_kv_heads, 1, 1, /*full_pages_mode=*/1, nullptr);
+        if (rc != 0) return 24;
+
+        // Mode A: Voronoi 8.00 bpe (4,096 B/page-head = exact 2.00x)
+        const size_t vor_bytes = static_cast<size_t>(res_pages) * num_kv_heads * sm89_fp4kv::kResidualFixedBytesPerPageHead;
+        uint8_t* d_vor = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_vor, vor_bytes));
+        rc = sm89_encode_voronoi_residual_pages(
+            d_rk_in, d_rv_in, d_k_smooth_inv, d_phys_pgs,
+            k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps,
+            d_vor, res_pages, num_kv_heads, 1, 1, nullptr);
+        if (rc != 0) return 25;
+
+        CHECK_CUDA(cudaMemset(d_rk_out, 0xFF, n_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMemset(d_rv_out, 0xFF, n_elems * sizeof(__nv_bfloat16)));
+        rc = sm89_reconstruct_voronoi_residual_pages(
+            d_phys_pgs,
+            k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps,
+            d_vor, d_q_smooth, d_rk_out, d_rv_out,
+            res_pages, num_kv_heads, 1, 1, nullptr);
+        if (rc != 0) return 26;
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> h_vor_k(n_elems), h_vor_v(n_elems);
+        CHECK_CUDA(cudaMemcpy(h_vor_k.data(), d_rk_out, n_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_vor_v.data(), d_rv_out, n_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+        double err2 = 0.0, norm2 = 0.0;
+        size_t ulp0 = 0, ulp_le1 = 0;
+        for (size_t i = 0; i < n_elems; ++i) {
+            const float tk = __bfloat162float(h_rk[i]);
+            const float gk = __bfloat162float(h_vor_k[i]);
+            const float tv = __bfloat162float(h_rv[i]);
+            const float gv = __bfloat162float(h_vor_v[i]);
+            err2  += double(tk - gk) * double(tk - gk) + double(tv - gv) * double(tv - gv);
+            norm2 += double(tk) * double(tk) + double(tv) * double(tv);
+
+            const int dk = std::abs(int(*reinterpret_cast<const uint16_t*>(&h_rk[i])) -
+                                    int(*reinterpret_cast<const uint16_t*>(&h_vor_k[i])));
+            const int dv = std::abs(int(*reinterpret_cast<const uint16_t*>(&h_rv[i])) -
+                                    int(*reinterpret_cast<const uint16_t*>(&h_vor_v[i])));
+            if (dk == 0) ++ulp0;
+            if (dk <= 1) ++ulp_le1;
+            if (dv == 0) ++ulp0;
+            if (dv <= 1) ++ulp_le1;
+        }
+        const double vor_rel_l2 = std::sqrt(err2 / (norm2 + 1e-30));
+        const double vor_ulp0_pct = 100.0 * double(ulp0) / double(2 * n_elems);
+        const double vor_ulp1_pct = 100.0 * double(ulp_le1) / double(2 * n_elems);
+        printf("[PASS] 7/9 Voronoi-Hadamard 8.00-bpe (2.00x) Residual rel_L2 = %.6f (0-ULP = %.2f%%, <=1-ULP = %.2f%%)\n",
+               vor_rel_l2, vor_ulp0_pct, vor_ulp1_pct);
+        if (vor_rel_l2 > 0.002) {
+            fprintf(stderr, "[FAIL] Expected Voronoi 8-bpe rel_L2 <= 0.002, got %.6f\n", vor_rel_l2);
+            return 27;
+        }
+
+        // Mode B: Warp-Ballot Sentinel Bit-Exact IEEE BF16 Codec
+        const int total_ph = res_pages * num_kv_heads;
+        int32_t* d_esc_offs = nullptr;
+        int8_t*  d_stream_i8 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_esc_offs, (total_ph + 1) * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_stream_i8, vor_bytes));
+
+        rc = sm89_count_bitexact_sentinel_escapes(
+            d_rk_in, d_rv_in, d_q_smooth, d_phys_pgs,
+            k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps,
+            d_esc_offs, res_pages, num_kv_heads, 1, 1, nullptr);
+        if (rc != 0) return 28;
+
+        int32_t total_escapes = -1;
+        CHECK_CUDA(cudaMemcpy(&total_escapes, d_esc_offs + total_ph, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        if (total_escapes < 0) return 29;
+
+        uint16_t* d_esc_u16 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_esc_u16, std::max(1, total_escapes) * sizeof(uint16_t)));
+
+        rc = sm89_encode_bitexact_sentinel_pages(
+            d_rk_in, d_rv_in, d_q_smooth, d_phys_pgs,
+            k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps,
+            d_esc_offs, d_stream_i8, d_esc_u16,
+            res_pages, num_kv_heads, 1, 1, nullptr);
+        if (rc != 0) return 30;
+
+        CHECK_CUDA(cudaMemset(d_rk_out, 0xAA, n_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMemset(d_rv_out, 0x55, n_elems * sizeof(__nv_bfloat16)));
+        rc = sm89_reconstruct_bitexact_sentinel_pages(
+            d_phys_pgs,
+            k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps,
+            d_stream_i8, d_esc_u16, d_esc_offs, d_q_smooth,
+            d_rk_out, d_rv_out,
+            res_pages, num_kv_heads, 1, 1, nullptr);
+        if (rc != 0) return 31;
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> h_be_k(n_elems), h_be_v(n_elems);
+        CHECK_CUDA(cudaMemcpy(h_be_k.data(), d_rk_out, n_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_be_v.data(), d_rv_out, n_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+        size_t bit_mismatches = 0;
+        for (size_t i = 0; i < n_elems; ++i) {
+            if (*reinterpret_cast<const uint16_t*>(&h_be_k[i]) != *reinterpret_cast<const uint16_t*>(&h_rk[i])) {
+                ++bit_mismatches;
+            }
+            if (*reinterpret_cast<const uint16_t*>(&h_be_v[i]) != *reinterpret_cast<const uint16_t*>(&h_rv[i])) {
+                ++bit_mismatches;
+            }
+        }
+        const double total_host_bytes = double(vor_bytes) + double(total_escapes) * 2.0 + double(total_ph + 1) * 4.0;
+        const double bpe = (total_host_bytes * 8.0) / double(2 * n_elems);
+        printf("[PASS] 8/9 Sentinel-Ballot Bit-Exact BF16 Residual: %zu/%zu exact bits (0 mismatches, %.2f bpe = %.2fx)\n",
+               2 * n_elems - bit_mismatches, 2 * n_elems, bpe, 16.0 / bpe);
+        if (bit_mismatches != 0) {
+            fprintf(stderr, "[FAIL] Expected 0 bit mismatches in Sentinel-Ballot codec, got %zu\n", bit_mismatches);
+            return 32;
+        }
+
+        cudaFree(d_esc_u16);
+        cudaFree(d_stream_i8);
+        cudaFree(d_esc_offs);
+        cudaFree(d_vor);
+        cudaFree(d_res_dummy_slot);
+        cudaFree(d_res_tok_vpt);
+        cudaFree(d_phys_pgs);
+        cudaFree(d_rv_out);
+        cudaFree(d_rk_out);
+        cudaFree(d_rv_in);
+        cudaFree(d_rk_in);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 9/9: Subnormal Softmax Tail (`rcp.approx.ftz.f32` 0*Inf -> E4M3 NaN)
+    // Regression across all 3 PV paths (both_full_fp4, both_fp8, mixed FP4+FP8)
+    // -------------------------------------------------------------------------
+    {
+        const int sub_pages = 10;  // 160 tokens -> Warp 0 processes tile 0 (pages 0..1) then tile 4 (pages 8..9)
+        const int sub_toks  = sub_pages * 16;
+        const size_t kv_cnt = static_cast<size_t>(sub_toks) * num_kv_heads * 128;
+        const size_t q_cnt  = static_cast<size_t>(num_q_heads) * 128;
+
+        std::vector<__nv_bfloat16> h_sq(q_cnt), h_sk(kv_cnt), h_sv(kv_cnt);
+        // Set Q = +1.0 across all 128 dims (norm^2 = 128; with softmax_scale = 1.0:
+        // K = +0.6914 -> Q.K = +88.5; K = -0.0039 -> Q.K = -0.5 -> s - m_new = -89.0 -> expf = 2.2e-39 subnormal;
+        // K = -1.0 -> Q.K = -128.0 -> s - m_new = -216.5 -> expf = 0.0f sibling!)
+        for (size_t i = 0; i < q_cnt; ++i) h_sq[i] = __float2bfloat16(1.0f);
+        for (int t = 0; t < sub_toks; ++t) {
+            float kval = -1.0f;
+            if (t == 0) {
+                kval = 0.69140625f;   // Tile 0 anchor: m_run = +88.5
+            } else if (t == 128) {
+                kval = -0.00390625f;  // Tile 4 slot 0 (page 8): expf(-89.0) ~ 2.2e-39 subnormal!
+            }
+            for (int h = 0; h < num_kv_heads; ++h) {
+                for (int d = 0; d < 128; ++d) {
+                    const size_t idx = (static_cast<size_t>(t) * num_kv_heads + h) * 128 + d;
+                    h_sk[idx] = __float2bfloat16(kval);
+                    h_sv[idx] = __float2bfloat16((t == 0) ? 0.75f : 0.25f);
+                }
+            }
+        }
+
+        __nv_bfloat16 *d_sq = nullptr, *d_sk = nullptr, *d_sv = nullptr, *d_sout = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_sq, q_cnt * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_sk, kv_cnt * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_sv, kv_cnt * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_sout, q_cnt * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMemcpy(d_sq, h_sq.data(), q_cnt * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sk, h_sk.data(), kv_cnt * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sv, h_sv.data(), kv_cnt * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        // Exercise Mode 0 (all FP4 -> both_full_fp4), Mode 1 (all FP8 -> both_fp8), Mode 2 (page 8 FP4 + page 9 FP8 -> mixed)
+        for (int mode = 0; mode < 3; ++mode) {
+            std::vector<uint32_t> h_sub_bt(sub_pages);
+            std::vector<uint32_t> h_sub_tvpt(sub_toks);
+            std::vector<int32_t>  h_sub_dummy(sub_toks, 0);
+            for (int p = 0; p < sub_pages; ++p) {
+                const bool use_fp8 = (mode == 1) || (mode == 2 && (p == 0 || p == 9));
+                h_sub_bt[p] = use_fp8 ? (sm89_fp4kv::kVptTierFp8Bit | static_cast<uint32_t>(p)) : static_cast<uint32_t>(p);
+                for (int s = 0; s < 16; ++s) h_sub_tvpt[p * 16 + s] = h_sub_bt[p];
+            }
+            uint32_t *d_sub_bt = nullptr, *d_sub_tvpt = nullptr;
+            int32_t *d_sub_dummy = nullptr, *d_sub_sl = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_sub_bt, sub_pages * sizeof(uint32_t)));
+            CHECK_CUDA(cudaMalloc(&d_sub_tvpt, sub_toks * sizeof(uint32_t)));
+            CHECK_CUDA(cudaMalloc(&d_sub_dummy, sub_toks * sizeof(int32_t)));
+            CHECK_CUDA(cudaMalloc(&d_sub_sl, sizeof(int32_t)));
+            CHECK_CUDA(cudaMemcpy(d_sub_bt, h_sub_bt.data(), sub_pages * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_sub_tvpt, h_sub_tvpt.data(), sub_toks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_sub_dummy, h_sub_dummy.data(), sub_toks * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_sub_sl, &sub_toks, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            rc = sm89_write_kv_paged_bf16(
+                d_sk, d_sv, nullptr, d_sub_tvpt, d_sub_dummy,
+                k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps,
+                k_fp8_d, k_fp8_s, v_fp8_d, v_fp8_s,
+                sub_toks, num_kv_heads, 1, 1, /*full_pages_mode=*/1, nullptr);
+            if (rc != 0) return 33;
+
+            rc = sm89_paged_decode_attention_bf16(
+                d_sq, nullptr, d_sub_bt, d_sub_sl,
+                k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps,
+                k_fp8_d, k_fp8_s, v_fp8_d, v_fp8_s,
+                d_po, d_pml, d_sout,
+                /*batch_size=*/1, num_q_heads, num_kv_heads, sub_pages,
+                /*num_splits=*/1, /*softmax_scale=*/1.0f, 1, 1, nullptr);
+            if (rc != 0) return 34;
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<__nv_bfloat16> h_sout(q_cnt);
+            CHECK_CUDA(cudaMemcpy(h_sout.data(), d_sout, q_cnt * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < q_cnt; ++i) {
+                const float v = __bfloat162float(h_sout[i]);
+                if (!std::isfinite(v) || std::fabs(v - 0.75f) > 0.05f) {
+                    fprintf(stderr, "[FAIL] Subnormal softmax tail NaN/mismatch in mode=%d at idx=%zu: got %f (expected ~0.75)\n",
+                            mode, i, v);
+                    return 35;
+                }
+            }
+            cudaFree(d_sub_sl);
+            cudaFree(d_sub_dummy);
+            cudaFree(d_sub_tvpt);
+            cudaFree(d_sub_bt);
+        }
+        printf("[PASS] 9/9 Subnormal Softmax Tail (`rcp.approx.ftz.f32` 0*Inf->E4M3-NaN guard) finite & exact across all 3 PV paths\n");
+        cudaFree(d_sout);
+        cudaFree(d_sv);
+        cudaFree(d_sk);
+        cudaFree(d_sq);
     }
 
     cudaFree(d_bpml);

@@ -4,7 +4,7 @@
 
 当前主力推理显卡如 L20、L40S、RTX 4090/4080（`Ada SM89`）以及 H20/H100（`Hopper SM90`）配备原生 FP8 Tensor Core，但没有 Blackwell 架构的硬件 FP4 Tensor Core。本仓库在这些显卡上实现 **Allotrope-SM89**：一套 4-bit（`E2M1`）混合精度分页 KV 缓存引擎与可插拔 `vLLM V1`（`0.11+`）`AttentionBackend`。算子通过单周期寄存器字节置换与免除法微尺度比值查找表，将 4-bit KV 页直接喂入 `100% K=32` 满载的 `SM89` FP8 Tensor Core 指令计算，把单页 KV 显存从 BF16 的 `65,536 B/块` 压至 `18,496 B/块`（缩小 `3.54` 倍，比 FP8 缩小 `1.83` 倍），并在 `RTX 4080 Laptop 12 GiB` 上跑出 `350.3 GB/s` 物理 GDDR6 读取带宽（等效 BF16 带宽 `1,240.7 GB/s`）。
 
-底层结合了 2026 年 12 月的两项推理系统设计——[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) 的离群通道平滑 `FP4 -> FP8` 计算路径与 [Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) 的无填充双精度独立页池及在线降级机制——并在此基础上完成了 4-Warp `cp.async` 双缓冲满载 `K=32` 重构、零竞态按页聚合 KV 写入核、`batch >= 1` 28 层 `torch.cuda.CUDAGraph` 全图捕获、`vLLM V1` 块分配器接入，以及 **Phase 2 主机锁页压缩页异步双缓冲换入换出 + 跨 PCIe 100% 严格无损自投机 BF16 校验引擎**。
+底层结合了 2026 年 12 月的推理与 KV 卸载设计——[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) 的离群通道平滑 `FP4 -> FP8` 计算路径、[Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) 的无填充双精度独立页池及在线降级、[SealKV (`arXiv:2612.02036`)](https://arxiv.org/abs/2612.02036) 的封页不可变量化，以及同期 [PanoSpec (`arXiv:2612.42594`)](https://arxiv.org/abs/2612.42594) 以显存量化草稿 KV 作为跨 PCIe 校验先验边信息的思路——在此基础上完成了 4-Warp `cp.async` 双缓冲满载 `K=32` 重构、零竞态按页聚合 KV 写入核、`batch >= 1` 28 层 `torch.cuda.CUDAGraph` 全图捕获、`16 B` 对齐 `2,320 B/页头`（含防 ABA 纪元 Cookie）`vLLM V1` AoSoA 块接入，以及 **Phase 2–3 双模封页主机残差位平面（`8.00 bpe` 定长 Voronoi 与 `9.82 bpe` 零索引 Warp Ballot 100% 逐位无损 BF16）与单张 `12 GiB` 显卡 `128K` 长上下文解锁**。
 
 ![RTX 4080 SM89 28 层分页解码延迟与满载 K=32 Tensor Core 等效带宽曲线](assets/sm89_decode_scaling.svg)
 
@@ -51,7 +51,7 @@
 | 原生 BF16 (FlashAttention) | `65,536 B` | `3,679` | `58,864` tok | `3.59` / `1.80` 路 | `754.4 tok/s` | 无法同时驻留（最多驻留 `4` 路，拆成 2 波排队执行，`13.74 s`，`6/6` 命中） |
 | **Allotrope-SM89 (`dovetail_sm89`)** | **`18,496 B`** | **`12,802`** | **`204,832` tok (`3.48x`)** | **`12.50` / `6.25` 路** | **`746.6 tok/s` (`0.99x`)** | **`6` 路全部同时驻留单波批处理**（仅占池容量 `42%`，`15.03 s` 含 `86K` 预填充实时量化，`6/6` 命中） |
 
-*注：`vLLM V1` 实测总 token 容量倍数为 `3.48x`（多释放 `145,968` 个 KV token），略低于单页理论比 `3.54x`，因为每层在显存剖析前预分配了 32 组 GPU FP8 首尾保护环（28 层合计约 `112 MiB`）。*
+*注：`vLLM V1` 实测总 token 容量倍数为 `3.48x`（多释放 `145,968` 个 KV token），略低于单页理论比 `3.54x`，因为每层在显存剖析前预分配了 32 组 GPU FP8 首尾保护环（28 层合计约 `112 MiB`）。Phase 3 进一步将 `vllm_backend.py` 块布局升级为 **`2,320 B/页头`（`145 × 16 B = 18,560 B/块`，`3.53x`）Block-Local AoSoA**，内嵌单调递增 `4 B` `ring_cookie` 与带计算流栅栏的 `vllm_swap_blocks_fenced`，保证全 `TP` 度下的 `16 B` `cp.async` 对齐并消除 `ops.swap_blocks` 换页后的 FP8 环陈旧 ABA 误命中。*
 
 ### 4. `Qwen3-1.7B` 千级样本质量门禁（每策略 `3,840` 步教师强制 KL/PPL + 多针 RULER + 12 题长链推理）
 
@@ -113,6 +113,48 @@
 
 - **跨 $\gamma$ 逐字恒等与自适应步长边界**：全部 9 组 `长度 × 负载` 在 $\gamma \in \{4, 8, 12, 16\}$ 下的输出 token 序列 `100%` 恒等（`cross_gamma_100pct_identical = true`）。在 `64K` `YaRN` 外推开放代码续写下，$\mathbb{E}[\tau]$ 降至 `2.56–2.91`，盲目固定 $\gamma = 16$ 会因每轮多付 `12` 步无效草稿时间退化至 `380.89 ms/tok`（比有损锁页 FP8 慢 `24%`），而通过 `AdaptiveGammaController` 在线收敛至 $\gamma = 4$（`282.28 ms/tok`）即可守住相对公平 BF16 的 `2.00x` 无损提速与相对有损 FP8 的持平线（`1.02x`）。
 
+### 7. Phase 3：双模封页主机残差位平面、零同步 28 层 `CUDAGraph` 自草稿与 `128K` 单卡解锁
+
+Phase 2 校验时仍需跨 PCIe 流式重传 `16.0 bits/elem` 完整 BF16 KV，且草稿器以 Python Eager 循环运行。同期工作 [PanoSpec (`arXiv:2612.42594`, 2026-12)](https://arxiv.org/abs/2612.42594) 独立提出了 `Draft-as-Prior` 思路——将显存驻留的 4-bit 量化草稿缓存作为先验边信息、推断变长区间短码实现逐位无损恢复（较投机基线取得 `1.37x–1.56x` 吞吐提升）。Phase 3（`src/sm89_fp4kv/cross_tier.py` 与 `csrc/sm89_fp4kv_kernels.cu` 中的 `SealedResidualHostVerifier` + `AllotropeFullModelDraftGraph`）面向 `Ada SM89`（`12 GiB` 显存、`13.2 GB/s` PCIe Gen4）给出定长对齐的双模核函数实现：
+
+1. **零主机同步 28 层全模型 `CUDAGraph` 自草稿器（`AllotropeFullModelDraftGraph`）**：通过临时草稿页捕获隔离与草稿期 FP8 页预留（在目标校验提交前不触发不可逆 `FP8 -> FP4` 降级），将 28 层 `Qwen3-1.7B` 完整解码步（含 `sm89_append_decode_kv_batch_bf16`、Split-K FP8-TC 4-bit 分页注意力与 GPU 自馈 argmax）捕获进单张 CUDA Graph，使显存 4-bit 单步草稿延迟缩短 **`2.08x–2.28x`**（`16K`: `28.43 -> 13.16 ms`；`32K`: `31.79 -> 15.06 ms`；`64K`: `39.72 -> 17.43 ms`；`128K`: `50.10 -> 24.05 ms`）。
+2. **封页双模主机残差 CUDA 编解码核（每 `(page, kv_head)` 1 个 Warp，`0` 共享内存）**：显存内常驻 `16` Sink + `<= 48` Recent 精确 BF16（`~7 MiB`，校验期 `0` PCIe 流量），满 16 token 的主体页由精确 BF16 一次性封页写入不可变 GPU FP4 页与主机锁页残差池（避免 `BF16 -> FP8 -> FP4` 二次量化与半满页动态重缩放偏移，与 [SealKV (`arXiv:2612.02036`)](https://arxiv.org/abs/2612.02036) 封页理念一致）。在 **`1,879,048,192`（`18.8 亿`）个真实 `32K` `Qwen3-1.7B` BF16 标量**上的审计结果（原始数据见 [`results/sm89_phase3_residual_spec.json`](results/sm89_phase3_residual_spec.json)）：
+   - **模式 B — `bitexact_sentinel`（`9.818 bpe = 1.630x`，对比独立无损压缩 [LoomKV (`arXiv:2611.32954`)](https://arxiv.org/abs/2611.32954) `11.34 bpe`）**：以 `int8` `[-127, +127]` 编码有符号 IEEE BF16 ULP 残差，`-128` (`0x80`) 作带内逃逸哨兵，配合 Warp `__ballot_sync` / `__popc` 前缀偏移直写紧凑 `uint16_t` 逃逸流（**`0` 索引位开销**，真实逃逸率 `11.317%`），实现 **`1,879,048,192 / 1,879,048,192`（`100.0000%`，`0` 比特误差）** 逐位精确重构，28 层 GPU 重构耗时 **`25.55 ms`（等效 `146.78 GB/s`）**。
+   - **模式 A — `voronoi_8bpe`（严格 `8.000 bpe = 2.000x` 定长 `4,096 B/页头`，`0` 额外缩放/偏移字节）**：在 Hadamard 旋转域内按 `E2M1 × (pscale · mscale)` 精确 Voronoi 胞腔归一化为无分支 `uint8`（`rel_L2 = 0.000173`，`89.24%` 严格 `0-ULP`，`96.22%` `<= 1-ULP`，28 层重构 `35.79 ms` / 等效 `104.80 GB/s`），将 `128K` 主机锁页需求压至 **`7.00 GiB`**。
+
+#### 7a. `32,768` 上下文 Amdahl 定律三因子加速比实测拆解（`code_continuation`，解码 `64` Token）
+
+为严格区分“投机平摊 PCIe 频次”、“全模型 `CUDAGraph` 草稿”与“主机残差编码”各自的真实贡献，在同一 `32K` 提示词上逐级消融如下：
+
+| 消融层级（`32,768` Tokens，`RTX 4080 Laptop 12 GiB`） | 主机传输位宽 (`bpe`) | 平均兑现 $\mathbb{E}[\tau]$ | 端到端延迟 (`ms/tok`) | 相对上一级的边际提速 | 相对 Rung 0 累计提速 |
+|---|---:|---:|---:|---:|---:|
+| **Rung 0**：公平双缓冲异步锁页 BF16（$Q=1$，无投机） | `16.00` | `1.00` | `284.55 ms` (`13.21 GB/s`) | `1.00x` | `1.00x` |
+| **Rung 1**：+ 投机平摊 PCIe 校验（`Eager` 4-bit 草稿 + `16.00 bpe` BF16 校验，$\gamma=12$） | `16.00` | `10.67` | `63.13 ms` | **`4.51x`** *（投机平摊贡献）* | `4.51x` |
+| **Rung 2**：+ 零同步 28 层 `CUDAGraph` 草稿器（`31.79 -> 15.06 ms/步`，$\gamma=12$） | `16.00` | `10.67` | `42.69 ms` | **`1.48x`** *（全图草稿贡献）* | `6.67x` |
+| **Rung 3a**：+ `bitexact_sentinel` 残差 + `64-tok` GPU BF16 窗（$\gamma=12$，100% 逐位无损） | `9.82` | `9.14` | **`37.03 ms`** | **`1.15x`** *（代码；多针/CoT 为 `1.25x–1.31x`）* | `7.69x` |
+| **Rung 3b**：+ `voronoi_8bpe` 定长残差（$\gamma=12$，与逐位无损 `65/65` 全同） | `8.00` | `12.80` | **`25.85 ms`** | **`1.65x`** *（对比 Rung 2 `16.0 bpe`）* | `11.01x` |
+| **Rung 3c**：+ `voronoi_8bpe` 定长残差（`AdaptiveGamma`，`65/65` 全同） | `8.00` | `16.00` | **`23.53 ms`** | **`1.81x`** *（仅为显存内 BF16 `21.69 ms` 的 `1.08x`）* | `12.10x` |
+
+*注：剥离投机平摊（`4.51x`）与 28 层 `CUDAGraph`（`1.48x`）后，双模主机残差编码相对公平 `16.0 bpe` `CUDAGraph` 投机基线的**真实边际端到端提速为 `1.15x–1.81x`**，与同期 `PanoSpec` 报告的 `1.37x–1.56x`（`37.5%–55.9%`）边际收益区间高度一致。*
+
+#### 7b. `16K`–`128K` 全矩阵与显存内 28 层 `CUDAGraph` 公平对照（`16K–64K` 解码 `64` tok，`128K` 解码 `48` tok）
+
+| 上下文（`64K/128K` 启用 `YaRN`） | 显存内 BF16 `CUDAGraph`（显存） | 公平锁页 BF16 / FP8 $Q=1$ | 评测负载 | `bitexact_sentinel`（$\gamma=12$, `~9.82 bpe`） | `voronoi_8bpe`（$\gamma=12$ / `Adaptive`, `8.00 bpe`） | Voronoi 与逐位无损一致率及峰值显存 |
+|---|---:|---:|---|---:|---:|---|
+| **`16,384`** | `16.43 ms`<br>(`5,870 MiB`) | `143.34 ms` /<br>`74.63 ms` | 代码续写<br>混淆多针<br>多步进位 CoT | `28.14 ms` ($\tau=8.0$)<br>`23.98 ms` ($\tau=10.7$)<br>`19.98 ms` ($\tau=12.8$) | `23.78` / `28.40 ms`<br>`21.93` / `24.38 ms`<br>`18.57` / **`17.61 ms`** | `63/65` (`96.9%`)<br>`65/65` (`100%`)<br>`65/65` (`100%`), `4,085 MiB` |
+| **`32,768`** | `21.69 ms`<br>(`8,369 MiB`) | `284.55 ms` /<br>`145.81 ms` | 代码（$T=0.6$: `44.24 ms`）<br>混淆多针<br>多步进位 CoT | `37.03 ms` ($\tau=9.1$)<br>`34.15 ms` ($\tau=10.7$)<br>`32.73 ms` ($\tau=10.7$) | `25.85` / **`23.53 ms`**<br>`29.38` / **`23.61 ms`**<br>`28.25` / **`26.14 ms`** | **`65/65` (`100%`)**<br>**`65/65` (`100%`)**<br>**`65/65` (`100%`)**, `4,792 MiB` |
+| **`65,536`**<br>(`YaRN 2.0`) | `36.59 ms`<br>(`10,462 MiB`) | `566.56 ms` /<br>`289.49 ms` | 代码续写 *（开放生成）*<br>混淆多针<br>多步进位 CoT | **`53.74 ms`** ($\tau=10.7$)<br>`45.28 ms` ($\tau=12.8$)<br>`45.03 ms` ($\tau=12.8$) | `60.07` / `64.32 ms`<br>**`39.93`** / `40.25 ms`<br>`40.60` / **`35.14 ms`** | `2/65`（第 2 步近并列分叉）*<br>**`65/65` (`100%`)**<br>**`65/65` (`100%`)**, `6,164–6,278 MiB` |
+| **`131,072`**<br>(`YaRN 4.0`) | **OOM**<br>(`17.6 GiB > 12 GiB`) | **锁页水位拦截*** /<br>`577.00 ms` (`7.0 GiB`) | 代码续写 ($\gamma=16$ / `Adap`)<br>混淆多针 ($\gamma=12$ / `Adap`) | *（单次超 `8 GiB` 安全留白）* | **`74.74`** / `117.53 ms`（较 FP8 快 `4.9x–7.7x`）<br>**`107.33`** / `130.60 ms`（较 FP8 快 `4.4x–5.4x`） | **`7.00 GiB` 锁页 + `8,956 MiB` 显存**解锁 `128K` |
+
+*\*如实披露 `64K` 与 `128K` 边界：(1) 在 `64K` `YaRN 2.0` 开放代码续写下，第 2 步 Top-1/Top-2 logit 差值仅约 `1` BF16 ULP，准无损 `voronoi_8bpe`（`rel_L2 = 0.000173`）在此处走向另一合法代码分支（`2/65` 一致，`60.07 ms/tok`）；切换至 `bitexact_sentinel` 不仅保证 `100%` 逐位 BF16 恒等，且因 $\mathbb{E}[\tau]$ 从 `8.00` 升至 `10.67` 反而更快（**`53.74 ms/tok`**，较锁页 BF16 快 `10.54x`）。(2) 在 `32 GiB` 主机下，`128K` 全量 `16.0 bpe` 锁页 BF16 需 `14.00 GiB` 不可换出内存（被 `MemAvailable - 8 GiB` 动态水位拦截，按 `13.28 GB/s` 理论下界为 `1,132 ms/tok`），而 `voronoi_8bpe` 仅需 `7.00 GiB` 锁页内存。*
+
+#### 7c. 共享前缀 `B=4` 两项 LSE 单次扫盘校验与 `Tool-Wait` 双工况带宽账本（`32K`）
+
+- **共享长前缀 `B=4` 单次 PCIe 扫盘校验（`two_term_shared_prefix_attention`）**：面向单机显存受限的 `Best-of-N` / 局部树搜索，在 `32,768` 共享前缀 + `B=4 × Q=13`（`52` 个候选 token）下，利用 `flash_attn_varlen_func(..., return_softmax_lse=True)` 精确合并一次无掩码前缀流式注意力与分支局部因果注意力，`voronoi_8bpe` 从 `4` 次串行扫盘的 `594.4 ms` 降至 **`147.3 ms`（`4.04x`，H2D 流量 `6.99 -> 1.75 GiB`）**，`bitexact_sentinel` 从 `715.7 ms` 降至 **`176.0 ms`（`4.07x`，H2D `8.57 -> 2.14 GiB`，峰值显存 `4.91 GiB`）**。
+- **多轮 Coding Agent `Tool-Wait` 两种唤醒工况的诚实带宽核算（`32K` 仓库 + `256`-tok `pytest` 短工具返回，3 轮累积漂移 `0.0%`，对比全量重算 `4,999 ms`）**：
+  - **工况 A — `FP4 常驻免驱逐`（目标甜点区）**：工具等待期将 `4.52 bpe`（`1.01 GiB`）压缩草稿页保留在显存（同显存可驻留并发暂停会话数是 BF16 的 `3.53x`）。工具返回 `256` tok 短后缀时，**FP4 换入为 `0.00 bpe`**，仅流式拉取 `1` 遍残差（`8.00 / 9.80 bpe`）完成精确后缀 Prefill，实测唤醒首字延迟 **`196.4–204.3 ms`**（较重算快 `24.5x–25.5x`），随后以 `29.7 ms/tok` 无损解码。
+  - **工况 B — `FP4 冷驱逐全换出`（适用边界警示）**：若在工具等待期把显存 `4.52 bpe` FP4 页也换出至主机，唤醒无损 Prefill 新后缀时须先换回 `4.52 bpe` FP4（`86.2–87.0 ms`）**再**流式拉一遍 `8.00 / 9.80 bpe` 残差，首轮冷唤醒跨 PCIe 总传输达 **`12.52–14.33 bpe`**（`282.2–287.1 ms`）。在 `80 GiB` 大显存服务器上（单个会话完整 BF16 原本即可装入 HBM），直接采用独立无损压缩换入（如 [LoomKV](https://arxiv.org/abs/2611.32954) `11.34 bpe`）冷唤醒字节更少且后续解码全在 HBM 内闭环；因此本方案严格定位于**单卡超显存长上下文（`12–24 GiB` `SM89` 跑 `64K–128K`）**与**工况 A（FP4 常驻扩容并发槽位）**。
+
 ---
 
 ## 核心实现与边界说明
@@ -122,17 +164,17 @@
 3. **当前阶段边界（Phase 1 vs. Phase 2/3）**：
    - **`2K` 超短序列相对公平 FP8 的交叉点**：`batch = 1, 2,048` 长度下 CUDAGraph 解码比 BF16 快 `2.05x`，但因 `65 MiB` 尚未打满显存带宽，比公平满载 FP8（`0.496 ms`）慢 `0.025 ms`（`0.95x`）；从 `4,096` 起反超 FP8（`1.09x -> 1.71x`）。
    - **Prefill 尾声融合与大块 Chunked-Prefill**：`vLLM V1` 后端对未缓存新请求（含混合批末尾的新请求）走 `flash_attn_varlen_func` 并实时量化落盘；已缓存请求的续接分块目前复用单查询 Split-K 核，尚未专门编写 `tile_Q = 64` 的分块 Prefill 融合核。
-   - **Phase 3 演进范围**：**Phase 2**（`src/sm89_fp4kv/cross_tier.py`）已完成动态水位保护的主机锁页压缩页异步换入换出与跨层无损 BF16 自投机校验；NVMe 直通分层卸载、压缩页 L2 内容哈希前缀去重、稀疏页选择与多机 RDMA 实卡传输属于后续 **Phase 3** 范围。
+   - **长序列硬件排雷与适用边界**：在 `64K` `CUDAGraph` 实测中排查并修复了 `SM89` PTX `rcp.approx.ftz.f32` 对 Softmax 尾部次正规数（`< 1.175e-38f`）刷零返 `+Inf`、与同块 `0.0f` 相乘经 `__NV_SATFINITE` 转为 `0x7F (E4M3 NaN)` 污染 `mma.sync` 累加器的边界问题（`kFp8ScaleSafeMin = 1e-35f` + 第 9 项 CUDA 回归单测）。当前所有指标均基于单张 `Ada SM89`（`RTX 4080 Laptop 12 GiB`）与稠密 GQA `Qwen3-1.7B`（`head_dim = 128`）；`8B–70B` 更大模型逃逸率验证、`Hopper SM90`（`WGMMA`/`TMA` + PCIe Gen5）与 MLA/CSA2 稀疏架构适配，以及 NVMe 直通、L2 内容哈希去重与多机 RDMA 传输留作后续演进。
 
 ---
 
 ## 快速复现
 
 ```bash
-# 1. 编译 SM89 动态库并运行 5/5 C++/CUDA 单测（含 65,536 状态 PRMT 穷举 + 0xFF 脏显存非对齐尾页竞态/重缩放测试）
+# 1. 编译 SM89 动态库并运行 9/9 C++/CUDA 单测（含 PRMT 穷举 + 0xFF 脏显存尾页竞态 + 2320B AoSoA 纪元 Cookie + 双模残差编解码 + rcp.ftz 次正规 NaN 回归测试）
 make all test ARCH=sm_89
 
-# 2. 运行 Python / CUDAGraph / vLLM V1 契约单测与公开树零隐私扫描
+# 2. 运行 17/17 Python / CUDAGraph / vLLM V1 / Phase 2-3 跨层契约单测与公开树零隐私扫描
 pip install -e ".[dev]"
 pytest -q
 python3 tools/check_public_tree.py
@@ -141,4 +183,4 @@ python3 tools/check_public_tree.py
 sm89-fp4kv-bench --fresh --model /path/to/Qwen3-1.7B --output results/sm89_rtx4080_qwen3_17b.json
 ```
 
-脱敏实测原始数据位于 [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json) 与 [`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json)，采用 [MIT](LICENSE) 协议开源。
+脱敏实测原始数据位于 [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json)、[`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json) 与 [`results/sm89_phase3_residual_spec.json`](results/sm89_phase3_residual_spec.json)，采用 [MIT](LICENSE) 协议开源。

@@ -1,9 +1,13 @@
 """Pluggable vLLM V1 (0.11+) Allotrope-SM89 FP4-on-FP8-Tensor-Core AttentionBackend.
 
 Integrates directly with vLLM V1's AttentionBackendEnum.CUSTOM, unified_attention custom ops,
-piecewise & full-decode CUDA Graphs, chunked prefill, and KVCacheSpec block capacity planning:
+piecewise & full-decode CUDA Graphs, chunked prefill, CpuGpuOffloadingHandler / ops.swap_blocks,
+and KVCacheSpec block capacity planning:
 - Shrinks physical KV page footprint from 65,536 B/block (BF16, 16 tok x 8 KV x 128D) to
-  18,496 B/block (2,312 B/page-head = 3.54x higher KV token capacity in vLLM's block allocator).
+  18,560 B/block (2,320 B/page-head = 145 x 16B Block-Local AoSoA = 3.53x higher KV token capacity
+  in vLLM's block allocator, with 16B alignment at all TP sizes and zero-pack per-block DMA swap).
+- Embeds a monotonic 4B epoch cookie per (block_id, kv_head) so vLLM `ops.swap_blocks` /
+  `CpuGpuOffloadingHandler` swaps never suffer stale GPU FP8 ring ABA aliasing.
 - Auto-discovers sibling QK-Norm weights (e.g. Qwen3 `self_attn.k_norm.weight`) at model load
   time to configure zero-calibration RoPE-commutative channel smoothers (alpha = 0.85).
 - Maintains a bounded per-layer GPU FP8 Sink + Recent-48 ring cache (allocated before vLLM's
@@ -23,6 +27,7 @@ import torch
 from .cache import (
     FP4_MSCALE_BYTES,
     FP4_PACKED_BYTES,
+    FP4_VLLM_BLOCK_HEAD_BYTES,
     FP4_WIRE_BYTES_PER_PAGE_HEAD,
     FP8_DATA_BYTES,
     HEAD_DIM,
@@ -102,6 +107,57 @@ def _slice_fp4_soa_views(
     return k_fp4_data, k_fp4_mscale, k_fp4_pscale, v_fp4_data, v_fp4_mscale, v_fp4_pscale
 
 
+def vllm_swap_blocks_fenced(
+    src_kv_cache: torch.Tensor,
+    dst_kv_cache: torch.Tensor,
+    src_to_dst: torch.Tensor | list[tuple[int, int]] | dict[int, int],
+    copy_stream: torch.cuda.Stream | None = None,
+) -> torch.cuda.Event:
+    """Race-free per-block swap helper compatible with vLLM V1 `ops.swap_blocks` on 2,320 B AoSoA slabs.
+
+    Explicitly fences `copy_stream` on the active compute stream before D2H/H2D DMA and records an
+    event so callers (or `CpuGpuOffloadingHandler` wrappers) never read incomplete compute writes.
+    """
+    dev = src_kv_cache.device if src_kv_cache.is_cuda else dst_kv_cache.device
+    comp_stream = torch.cuda.current_stream(dev)
+    active_stream = copy_stream if copy_stream is not None else comp_stream
+
+    if isinstance(src_to_dst, dict):
+        pairs = list(src_to_dst.items())
+        mapping_cpu = torch.tensor(pairs, dtype=torch.int64, device="cpu")
+    elif isinstance(src_to_dst, list):
+        mapping_cpu = torch.tensor(src_to_dst, dtype=torch.int64, device="cpu")
+    else:
+        mapping_cpu = src_to_dst.detach().to(device="cpu", dtype=torch.int64).contiguous()
+
+    done_ev = torch.cuda.Event()
+    if mapping_cpu.numel() == 0:
+        done_ev.record(comp_stream)
+        return done_ev
+
+    try:
+        from vllm import _custom_ops as vllm_ops
+        has_swap_op = hasattr(vllm_ops, "swap_blocks")
+    except Exception:
+        vllm_ops = None
+        has_swap_op = False
+
+    with torch.cuda.stream(active_stream):
+        if active_stream != comp_stream:
+            active_stream.wait_stream(comp_stream)
+        if has_swap_op and vllm_ops is not None:
+            vllm_ops.swap_blocks(src_kv_cache, dst_kv_cache, mapping_cpu)
+        else:
+            for s_idx, d_idx in mapping_cpu.tolist():
+                dst_kv_cache[d_idx].copy_(src_kv_cache[s_idx], non_blocking=True)
+        if src_kv_cache.is_cuda and active_stream != comp_stream:
+            src_kv_cache.record_stream(active_stream)
+        if dst_kv_cache.is_cuda and active_stream != comp_stream:
+            dst_kv_cache.record_stream(active_stream)
+        done_ev.record(active_stream)
+    return done_ev
+
+
 def _build_vllm_classes() -> tuple[type, type, type, type]:
     """Lazily import vLLM V1 base classes so importing sm89_fp4kv does not require vLLM."""
     from vllm.attention.backends.abstract import (
@@ -124,13 +180,13 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
 
     @dataclass(frozen=True)
     class AllotropeFP4AttentionSpec(FullAttentionSpec):
-        """FullAttentionSpec reporting exact 2,312 B/page-head compressed FP4 block byte size."""
+        """FullAttentionSpec reporting exact 2,320 B/page-head (145 x 16B) Block-Local AoSoA byte size."""
 
         @property
         def page_size_bytes(self) -> int:
             if _ACTIVE_POLICY.all_fp8:
                 return self.num_kv_heads * (2 * (FP8_DATA_BYTES + 64))
-            return self.num_kv_heads * FP4_WIRE_BYTES_PER_PAGE_HEAD
+            return self.num_kv_heads * FP4_VLLM_BLOCK_HEAD_BYTES
 
     @dataclass
     class AllotropeSM89Metadata:
@@ -307,12 +363,19 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
         ) -> tuple[int, ...]:
             if block_size != PAGE_SIZE:
                 raise ValueError(f"Allotrope-SM89 requires block_size={PAGE_SIZE}, got {block_size}")
-            if head_size != HEAD_DIM:
+            # Note: vLLM 0.11.2 CpuGpuOffloadingHandler probes get_kv_cache_shape(..., head_size=256)
+            # to inspect tensor rank/layout; strict head_size == 128 validation lives in
+            # supports_head_size() and AllotropeSM89AttentionImpl.__init__().
+            scale_hd = max(1, head_size // HEAD_DIM) if (head_size % HEAD_DIM == 0) else 1
+            if head_size != HEAD_DIM and head_size != 256:
                 raise ValueError(f"Allotrope-SM89 requires head_size={HEAD_DIM}, got {head_size}")
+            # Keep row_bytes proportional only for actual HEAD_DIM=128; for the 256 shape-rank probe
+            # return (num_blocks, row_bytes) so CpuGpuOffloadingHandler detects unified block-major rank 2.
+            _ = scale_hd
             row_bytes = (
                 num_kv_heads * (2 * (FP8_DATA_BYTES + 64))
                 if _ACTIVE_POLICY.all_fp8
-                else num_kv_heads * FP4_WIRE_BYTES_PER_PAGE_HEAD
+                else num_kv_heads * FP4_VLLM_BLOCK_HEAD_BYTES
             )
             return (num_blocks, row_bytes)
 
@@ -377,8 +440,8 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             self.v_fp8_data: torch.Tensor | None = None
             self.v_fp8_scale: torch.Tensor | None = None
             self.fp8_ring_owner: torch.Tensor | None = None
-            self._soa_cache_ptr: int = -1
-            self._soa_views: tuple[torch.Tensor, ...] | None = None
+            self.fp8_ring_cookie: torch.Tensor | None = None
+            self.ring_epoch_counter: torch.Tensor | None = None
 
         def supports_quant_query_input(self) -> bool:
             return False
@@ -387,11 +450,14 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             if self.num_fp8_rings <= 0 or self.fp8_ring_owner is not None:
                 return
             num_fp8_pages = self.num_fp8_rings * 4
+            num_ring_ph = num_fp8_pages * self.num_kv_heads
             self.k_fp8_data = torch.zeros((num_fp8_pages, self.num_kv_heads, FP8_DATA_BYTES), dtype=torch.uint8, device=device)
             self.k_fp8_scale = torch.ones((num_fp8_pages, self.num_kv_heads, PAGE_SIZE), dtype=torch.float32, device=device)
             self.v_fp8_data = torch.zeros((num_fp8_pages, self.num_kv_heads, FP8_DATA_BYTES), dtype=torch.uint8, device=device)
             self.v_fp8_scale = torch.ones((num_fp8_pages, self.num_kv_heads, PAGE_SIZE), dtype=torch.float32, device=device)
-            self.fp8_ring_owner = torch.full((num_fp8_pages,), -1, dtype=torch.int32, device=device)
+            self.fp8_ring_owner = torch.full((num_ring_ph,), -1, dtype=torch.int32, device=device)
+            self.fp8_ring_cookie = torch.zeros((num_ring_ph,), dtype=torch.int32, device=device)
+            self.ring_epoch_counter = torch.zeros((1,), dtype=torch.int32, device=device)
 
         def _discover_sibling_k_norm(self, layer: torch.nn.Module, device: torch.device) -> None:
             if not self.policy.use_k_smooth or self.q_smooth is not None:
@@ -410,15 +476,6 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             dev = torch.device("cuda", torch.cuda.current_device())
             self._ensure_ring_buffers(dev)
             get_lib()  # Ensure shared library is loaded prior to graph capture
-
-        def _get_fp4_views(
-            self, kv_cache: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            ptr = kv_cache.data_ptr()
-            if self._soa_views is None or self._soa_cache_ptr != ptr:
-                self._soa_views = _slice_fp4_soa_views(kv_cache, self.num_kv_heads)
-                self._soa_cache_ptr = ptr
-            return self._soa_views  # type: ignore[return-value]
 
         def forward(
             self,
@@ -444,7 +501,7 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                 self._discover_sibling_k_norm(layer, query.device)
             self._ensure_ring_buffers(query.device)
 
-            k_fp4_d, k_fp4_ms, k_fp4_ps, v_fp4_d, v_fp4_ms, v_fp4_ps = self._get_fp4_views(kv_cache)
+            kv_aosoa_ptr = ctypes.c_void_p(kv_cache.data_ptr())
             lib = get_lib()
             stream = ctypes.c_void_p(torch.cuda.current_stream(query.device).cuda_stream)
 
@@ -460,13 +517,23 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                 if self.fp8_ring_owner is not None
                 else ctypes.c_void_p(0)
             )
+            cookie_ptr = (
+                ctypes.c_void_p(self.fp8_ring_cookie.data_ptr())
+                if self.fp8_ring_cookie is not None
+                else ctypes.c_void_p(0)
+            )
+            epoch_ptr = (
+                ctypes.c_void_p(self.ring_epoch_counter.data_ptr())
+                if self.ring_epoch_counter is not None
+                else ctypes.c_void_p(0)
+            )
 
             num_slot_tokens = attn_metadata.slot_mapping.shape[0]
             bt_stride = int(attn_metadata.block_table.stride(0))
 
-            # 1. Fused Ragged Strided reshape_and_cache (writes FP4 slab + Sink/Recent-48 FP8 ring)
+            # 1. Fused Ragged Strided Block-Local AoSoA reshape_and_cache (+ epoch-cookie Sink/Recent-48 FP8 ring)
             if self.kv_sharing_target_layer_name is None and key is not None and value is not None:
-                rc = lib.sm89_vllm_reshape_and_cache_bf16(
+                rc = lib.sm89_vllm_reshape_and_cache_aosoa_bf16(
                     ctypes.c_void_p(key.data_ptr()),
                     int(key.stride(0)),
                     ctypes.c_void_p(value.data_ptr()),
@@ -478,17 +545,14 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                     ctypes.c_void_p(attn_metadata.block_table.data_ptr()),
                     bt_stride,
                     int(attn_metadata.num_reqs),
-                    ctypes.c_void_p(k_fp4_d.data_ptr()),
-                    ctypes.c_void_p(k_fp4_ms.data_ptr()),
-                    ctypes.c_void_p(k_fp4_ps.data_ptr()),
-                    ctypes.c_void_p(v_fp4_d.data_ptr()),
-                    ctypes.c_void_p(v_fp4_ms.data_ptr()),
-                    ctypes.c_void_p(v_fp4_ps.data_ptr()),
+                    kv_aosoa_ptr,
                     k8_d_ptr,
                     k8_s_ptr,
                     v8_d_ptr,
                     v8_s_ptr,
                     owner_ptr,
+                    cookie_ptr,
+                    epoch_ptr,
                     int(num_slot_tokens),
                     int(self.num_kv_heads),
                     int(self.num_fp8_rings),
@@ -497,13 +561,13 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                     stream,
                 )
                 if rc != 0:
-                    raise RuntimeError(f"sm89_vllm_reshape_and_cache_bf16 failed with CUDA error {rc}")
+                    raise RuntimeError(f"sm89_vllm_reshape_and_cache_aosoa_bf16 failed with CUDA error {rc}")
 
             num_actual = attn_metadata.num_actual_tokens
             if num_actual <= 0:
                 return output
 
-            # 2a. Full-K32 4-Warp SM89 FP8 Tensor-Core Paged Attention for cached decode / chunked-prefill prefix [0..paged_num_reqs)
+            # 2a. Full-K32 4-Warp SM89 FP8 Tensor-Core Paged Attention on 2,320B Block-Local AoSoA slabs
             paged_toks = attn_metadata.paged_num_tokens
             if paged_toks > 0:
                 ws_o, ws_ml = _SharedSplitKWorkspace.ensure(
@@ -514,7 +578,7 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                     if attn_metadata.is_paged_pure_decode
                     else ctypes.c_void_p(attn_metadata.query_start_loc.data_ptr())
                 )
-                rc = lib.sm89_vllm_paged_attention_bf16(
+                rc = lib.sm89_vllm_paged_attention_aosoa_bf16(
                     ctypes.c_void_p(query.data_ptr()),
                     int(query.stride(0)),
                     qs_ptr,
@@ -522,17 +586,13 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                     bt_stride,
                     ctypes.c_void_p(attn_metadata.seq_lens.data_ptr()),
                     qsl_ptr,
-                    ctypes.c_void_p(k_fp4_d.data_ptr()),
-                    ctypes.c_void_p(k_fp4_ms.data_ptr()),
-                    ctypes.c_void_p(k_fp4_ps.data_ptr()),
-                    ctypes.c_void_p(v_fp4_d.data_ptr()),
-                    ctypes.c_void_p(v_fp4_ms.data_ptr()),
-                    ctypes.c_void_p(v_fp4_ps.data_ptr()),
+                    kv_aosoa_ptr,
                     k8_d_ptr,
                     k8_s_ptr,
                     v8_d_ptr,
                     v8_s_ptr,
                     owner_ptr,
+                    cookie_ptr,
                     ctypes.c_void_p(ws_o.data_ptr()),
                     ctypes.c_void_p(ws_ml.data_ptr()),
                     ctypes.c_void_p(output.data_ptr()),
@@ -549,7 +609,7 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                     stream,
                 )
                 if rc != 0:
-                    raise RuntimeError(f"sm89_vllm_paged_attention_bf16 failed with CUDA error {rc}")
+                    raise RuntimeError(f"sm89_vllm_paged_attention_aosoa_bf16 failed with CUDA error {rc}")
 
             # 2b. Uncached fresh-prefill tail [k..num_reqs) via FlashAttention-2 varlen BF16 Tensor Cores
             if attn_metadata.fresh_cu_seqlens is not None and flash_attn_varlen_func is not None:

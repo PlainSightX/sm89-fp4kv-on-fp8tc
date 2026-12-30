@@ -19,6 +19,8 @@ HEAD_DIM = 128
 FP4_PACKED_BYTES = 1024
 FP4_MSCALE_BYTES = 128
 FP4_WIRE_BYTES_PER_PAGE_HEAD = 2 * (FP4_PACKED_BYTES + FP4_MSCALE_BYTES + 4)  # 2312 B
+FP4_VLLM_BLOCK_HEAD_BYTES = 2320  # 145 * 16B Block-Local AoSoA record (2312B + 4B cookie + 4B pad)
+RESIDUAL_FIXED_BYTES_PER_PAGE_HEAD = 2 * PAGE_SIZE * HEAD_DIM  # 4096 B (8.00 bpe = 2.00x vs 8192 B BF16)
 FP8_DATA_BYTES = 2048
 FP8_WIRE_BYTES_PER_PAGE_HEAD = 2 * (FP8_DATA_BYTES + 64)  # 4224 B
 
@@ -115,8 +117,8 @@ class PagedMixedPrecisionKVLayer:
             max_fp8_pages = batch_size * self.max_pages_per_seq + 4 * batch_size
             max_fp4_pages = 1
         else:
-            protected = policy.sink_fp8_pages + policy.recent_fp8_pages + 2
-            max_fp8_pages = max(1, batch_size * min(self.max_pages_per_seq, protected))
+            protected = policy.sink_fp8_pages + policy.recent_fp8_pages + 4
+            max_fp8_pages = max(1, batch_size * min(self.max_pages_per_seq + 4, protected))
             max_fp4_pages = max(1, batch_size * self.max_pages_per_seq + 4 * batch_size)
 
         self.max_fp4_pages = max_fp4_pages
@@ -452,6 +454,224 @@ class PagedMixedPrecisionKVLayer:
             self._bt_gpu_dirty = False
         return self._bt_gpu, self._seqlens_gpu
 
+    def prepare_for_drafting(self, max_draft_tokens: int, batch_idx: int = 0) -> None:
+        """Pre-reserve temporary FP8 VPT pages for up to `max_draft_tokens` speculative steps without demoting."""
+        if max_draft_tokens <= 0:
+            self.sync_metadata_to_gpu()
+            return
+        if not self.policy.all_fp8 and self.policy.recent_fp8_pages < 1:
+            raise ValueError("Zero-sync speculative drafting requires recent_fp8_pages >= 1 or all_fp8=True")
+        cur_len = self.seq_lens[batch_idx]
+        needed_pages = (cur_len + max_draft_tokens + PAGE_SIZE - 1) // PAGE_SIZE
+        if needed_pages > self.max_pages_per_seq:
+            raise ValueError(
+                f"Draft horizon ({cur_len + max_draft_tokens} tok, {needed_pages} pages) exceeds max_pages_per_seq={self.max_pages_per_seq}"
+            )
+        tbl = self.vpt_tables[batch_idx]
+        while len(tbl) < needed_pages:
+            tbl.append(self._alloc_vpt_page(want_fp8=True))
+            self._bt_gpu_dirty = True
+        self.sync_metadata_to_gpu()
+
+    def seal_full_fp4_pages_from_bf16(
+        self,
+        start_logical_pg: int,
+        k_bf16: torch.Tensor,
+        v_bf16: torch.Tensor,
+        batch_idx: int = 0,
+    ) -> torch.Tensor:
+        """Directly quantize full 16-token BF16 body pages into immutable FP4 slabs (zero FP8->FP4 double quant)."""
+        num_toks = int(k_bf16.shape[0])
+        if num_toks <= 0 or (num_toks % PAGE_SIZE) != 0:
+            raise ValueError(f"seal_full_fp4_pages_from_bf16 expects positive multiple of 16 tokens, got {num_toks}")
+        num_pages = num_toks // PAGE_SIZE
+        tbl = self.vpt_tables[batch_idx]
+        phys_fp4_list: list[int] = []
+        for i in range(num_pages):
+            l_pg = start_logical_pg + i
+            while len(tbl) <= l_pg:
+                tbl.append(self._alloc_vpt_page(want_fp8=False))
+            vpt_cur = tbl[l_pg]
+            if vpt_cur & VPT_TIER_FP8_BIT:
+                self._free_vpt_page(vpt_cur)
+                vpt_cur = self._alloc_vpt_page(want_fp8=False)
+                tbl[l_pg] = vpt_cur
+            phys_fp4_list.append(vpt_cur & VPT_PHYS_MASK)
+
+        phys_gpu = torch.tensor(phys_fp4_list, dtype=torch.int32, device=self.device)
+        tok_vpt_gpu = phys_gpu.repeat_interleave(PAGE_SIZE)
+        dummy_slots = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        k_c = k_bf16.contiguous()
+        v_c = v_bf16.contiguous()
+        ks_ptr = ctypes.c_void_p(self.k_smooth_inv.data_ptr()) if self.k_smooth_inv is not None else ctypes.c_void_p(0)
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+        rc = get_lib().sm89_write_kv_paged_bf16(
+            ctypes.c_void_p(k_c.data_ptr()),
+            ctypes.c_void_p(v_c.data_ptr()),
+            ks_ptr,
+            ctypes.c_void_p(tok_vpt_gpu.data_ptr()),
+            ctypes.c_void_p(dummy_slots.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_scale.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_scale.data_ptr()),
+            num_toks,
+            self.num_kv_heads,
+            int(self.policy.apply_hadamard_k),
+            int(self.policy.apply_hadamard_v),
+            1,
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm89_write_kv_paged_bf16 (seal_full_fp4) failed with CUDA error {rc}")
+        self._bt_gpu_dirty = True
+        return phys_gpu
+
+    def write_fp8_window_from_bf16(
+        self,
+        start_logical_pg: int,
+        k_bf16: torch.Tensor,
+        v_bf16: torch.Tensor,
+        new_total_seq_len: int,
+        batch_idx: int = 0,
+    ) -> None:
+        """Write Sink or Recent-48 BF16 tokens directly into FP8 VPT pages and update `seq_lens`."""
+        num_toks = int(k_bf16.shape[0])
+        target_total_pages = (new_total_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+        tbl = self.vpt_tables[batch_idx]
+        while len(tbl) > target_total_pages:
+            self._free_vpt_page(tbl.pop())
+        while len(tbl) < target_total_pages:
+            tbl.append(self._alloc_vpt_page(want_fp8=True))
+
+        if num_toks > 0:
+            num_win_pages = (num_toks + PAGE_SIZE - 1) // PAGE_SIZE
+            for i in range(num_win_pages):
+                l_pg = start_logical_pg + i
+                if not (tbl[l_pg] & VPT_TIER_FP8_BIT):
+                    self._free_vpt_page(tbl[l_pg])
+                    tbl[l_pg] = self._alloc_vpt_page(want_fp8=True)
+
+            tok_vpts = [tbl[start_logical_pg + (t // PAGE_SIZE)] for t in range(num_toks)]
+            tok_slots = [t % PAGE_SIZE for t in range(num_toks)]
+            vpt_gpu = torch.tensor(tok_vpts, dtype=torch.int32, device=self.device)
+            slot_gpu = torch.tensor(tok_slots, dtype=torch.int32, device=self.device)
+            k_c = k_bf16.contiguous()
+            v_c = v_bf16.contiguous()
+            ks_ptr = ctypes.c_void_p(self.k_smooth_inv.data_ptr()) if self.k_smooth_inv is not None else ctypes.c_void_p(0)
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            full_mode = 1 if (num_toks % PAGE_SIZE == 0) else 0
+            rc = get_lib().sm89_write_kv_paged_bf16(
+                ctypes.c_void_p(k_c.data_ptr()),
+                ctypes.c_void_p(v_c.data_ptr()),
+                ks_ptr,
+                ctypes.c_void_p(vpt_gpu.data_ptr()),
+                ctypes.c_void_p(slot_gpu.data_ptr()),
+                ctypes.c_void_p(self.k_fp4_data.data_ptr()),
+                ctypes.c_void_p(self.k_fp4_mscale.data_ptr()),
+                ctypes.c_void_p(self.k_fp4_pscale.data_ptr()),
+                ctypes.c_void_p(self.v_fp4_data.data_ptr()),
+                ctypes.c_void_p(self.v_fp4_mscale.data_ptr()),
+                ctypes.c_void_p(self.v_fp4_pscale.data_ptr()),
+                ctypes.c_void_p(self.k_fp8_data.data_ptr()),
+                ctypes.c_void_p(self.k_fp8_scale.data_ptr()),
+                ctypes.c_void_p(self.v_fp8_data.data_ptr()),
+                ctypes.c_void_p(self.v_fp8_scale.data_ptr()),
+                num_toks,
+                self.num_kv_heads,
+                int(self.policy.apply_hadamard_k),
+                int(self.policy.apply_hadamard_v),
+                full_mode,
+                stream,
+            )
+            if rc != 0:
+                raise RuntimeError(f"sm89_write_kv_paged_bf16 (fp8_window) failed with CUDA error {rc}")
+
+        self.seq_lens[batch_idx] = new_total_seq_len
+        self._bt_gpu_dirty = True
+
+    def graph_append_and_decode(
+        self,
+        q_bf16: torch.Tensor,
+        k_bf16: torch.Tensor,
+        v_bf16: torch.Tensor,
+        seq_lens_gpu: torch.Tensor,
+        workspace_o: torch.Tensor,
+        workspace_ml: torch.Tensor,
+        num_splits: int,
+        softmax_scale: float,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        """100% device-driven single-token KV append + paged decode attention for CUDAGraph capture."""
+        lib = get_lib()
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+        ks_ptr = ctypes.c_void_p(self.k_smooth_inv.data_ptr()) if self.k_smooth_inv is not None else ctypes.c_void_p(0)
+        qs_ptr = ctypes.c_void_p(self.q_smooth.data_ptr()) if self.q_smooth is not None else ctypes.c_void_p(0)
+
+        rc = lib.sm89_append_decode_kv_batch_bf16(
+            ctypes.c_void_p(k_bf16.data_ptr()),
+            ctypes.c_void_p(v_bf16.data_ptr()),
+            ks_ptr,
+            ctypes.c_void_p(self._bt_gpu.data_ptr()),
+            ctypes.c_void_p(seq_lens_gpu.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_scale.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_scale.data_ptr()),
+            self.batch_size,
+            self.num_kv_heads,
+            self.max_pages_per_seq,
+            int(self.policy.apply_hadamard_k),
+            int(self.policy.apply_hadamard_v),
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm89_append_decode_kv_batch_bf16 (graph) failed with CUDA error {rc}")
+
+        rc = lib.sm89_paged_decode_attention_bf16(
+            ctypes.c_void_p(q_bf16.data_ptr()),
+            qs_ptr,
+            ctypes.c_void_p(self._bt_gpu.data_ptr()),
+            ctypes.c_void_p(seq_lens_gpu.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_scale.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_scale.data_ptr()),
+            ctypes.c_void_p(workspace_o.data_ptr()),
+            ctypes.c_void_p(workspace_ml.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            self.batch_size,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.max_pages_per_seq,
+            int(num_splits),
+            float(softmax_scale),
+            int(self.policy.apply_hadamard_k),
+            int(self.policy.apply_hadamard_v),
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm89_paged_decode_attention_bf16 (graph) failed with CUDA error {rc}")
+        return out
+
     def recommend_num_splits(self, max_pages_active: int, max_ws_splits: int) -> int:
         ctas_per_split = self.batch_size * self.num_kv_heads
         ctas_per_wave = 2 * self._num_sms  # 2 co-resident 4-warp CTAs per SM
@@ -662,18 +882,35 @@ class AllotropeDecodeGraphRunner:
             self.num_splits = max(1, min(num_splits, cache.max_splits))
         self.softmax_scale = softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(HEAD_DIM))
 
-        shape = (cache.batch_size, cache.num_q_heads, HEAD_DIM)
-        self.static_q = torch.zeros(shape, dtype=torch.bfloat16, device=self.device)
-        self.static_outs = [
-            torch.empty(shape, dtype=torch.bfloat16, device=self.device)
-            for _ in range(cache.num_layers)
-        ]
+        with torch.inference_mode(False), torch.no_grad():
+            shape = (cache.batch_size, cache.num_q_heads, HEAD_DIM)
+            self.static_q = torch.zeros(shape, dtype=torch.bfloat16, device=self.device)
+            self.static_outs = [
+                torch.empty(shape, dtype=torch.bfloat16, device=self.device)
+                for _ in range(cache.num_layers)
+            ]
 
-        # Warmup on side stream before CUDAGraph capture
-        capture_stream = torch.cuda.Stream(device=self.device)
-        capture_stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(capture_stream):
-            for _ in range(3):
+            # Warmup on side stream before CUDAGraph capture (must run outside InferenceMode
+            # so PyTorch's global CUDA RNG offset_extragraph_ tensor never becomes an InferenceTensor)
+            capture_stream = torch.cuda.Stream(device=self.device)
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(capture_stream):
+                for _ in range(3):
+                    for l_idx, layer in enumerate(cache.layers):
+                        layer.decode_attention(
+                            self.static_q,
+                            cache.workspace_o,
+                            cache.workspace_ml,
+                            num_splits=self.num_splits,
+                            softmax_scale=self.softmax_scale,
+                            out=self.static_outs[l_idx],
+                            sync_metadata=False,
+                        )
+            torch.cuda.current_stream(self.device).wait_stream(capture_stream)
+
+            self._graph_pool = torch.cuda.graph_pool_handle()
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph, pool=self._graph_pool, stream=capture_stream):
                 for l_idx, layer in enumerate(cache.layers):
                     layer.decode_attention(
                         self.static_q,
@@ -684,21 +921,7 @@ class AllotropeDecodeGraphRunner:
                         out=self.static_outs[l_idx],
                         sync_metadata=False,
                     )
-        torch.cuda.current_stream(self.device).wait_stream(capture_stream)
-
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph, stream=capture_stream):
-            for l_idx, layer in enumerate(cache.layers):
-                layer.decode_attention(
-                    self.static_q,
-                    cache.workspace_o,
-                    cache.workspace_ml,
-                    num_splits=self.num_splits,
-                    softmax_scale=self.softmax_scale,
-                    out=self.static_outs[l_idx],
-                    sync_metadata=False,
-                )
-        torch.cuda.synchronize(self.device)
+            torch.cuda.synchronize(self.device)
 
     def replay(self, q_bf16: torch.Tensor | None = None, sync_metadata: bool = True) -> list[torch.Tensor]:
         if sync_metadata:
@@ -818,3 +1041,7 @@ class AllotropeMixedPrecisionKVCache:
         softmax_scale: float | None = None,
     ) -> AllotropeDecodeGraphRunner:
         return AllotropeDecodeGraphRunner(self, num_splits=num_splits, softmax_scale=softmax_scale)
+
+    def prepare_for_drafting(self, max_draft_tokens: int, batch_idx: int = 0) -> None:
+        for layer in self.layers:
+            layer.prepare_for_drafting(max_draft_tokens=max_draft_tokens, batch_idx=batch_idx)

@@ -153,5 +153,64 @@ def get_lib() -> ctypes.CDLL:
     ]
     lib.sm89_pd_unpack_pages.restype = ci
 
+    lib.sm89_vllm_reshape_and_cache_aosoa_bf16.argtypes = [
+        vp, cl, vp, cl, vp,
+        vp, vp, vp, vp, ci, ci,
+        vp,
+        vp, vp, vp, vp, vp, vp, vp,
+        ci, ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_vllm_reshape_and_cache_aosoa_bf16.restype = ci
+
+    lib.sm89_vllm_paged_attention_aosoa_bf16.argtypes = [
+        vp, cl, vp, vp, ci, vp, vp,
+        vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, cl,
+        ci, ci, ci, ci, ci, ci, cf, ci, ci, vp,
+    ]
+    lib.sm89_vllm_paged_attention_aosoa_bf16.restype = ci
+
+    lib.sm89_encode_voronoi_residual_pages.argtypes = [
+        vp, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp,
+        ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_encode_voronoi_residual_pages.restype = ci
+
+    lib.sm89_reconstruct_voronoi_residual_pages.argtypes = [
+        vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp,
+        ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_reconstruct_voronoi_residual_pages.restype = ci
+
+    lib.sm89_count_bitexact_sentinel_escapes.argtypes = [
+        vp, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp,
+        ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_count_bitexact_sentinel_escapes.restype = ci
+
+    lib.sm89_encode_bitexact_sentinel_pages.argtypes = [
+        vp, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp,
+        ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_encode_bitexact_sentinel_pages.restype = ci
+
+    lib.sm89_reconstruct_bitexact_sentinel_pages.argtypes = [
+        vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp,
+        vp, vp,
+        ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_reconstruct_bitexact_sentinel_pages.restype = ci
+
     _LIB_CACHE = lib
     return lib

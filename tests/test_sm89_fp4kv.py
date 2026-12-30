@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from sm89_fp4kv import (
+    FP4_VLLM_BLOCK_HEAD_BYTES,
     FP4_WIRE_BYTES_PER_PAGE_HEAD,
     FP8_WIRE_BYTES_PER_PAGE_HEAD,
     HEAD_DIM,
@@ -452,9 +453,11 @@ def test_vllm_strided_ragged_chunked_prefill_and_spec_registration() -> None:
             from sm89_fp4kv.vllm_backend import AllotropeFP4AttentionSpec
             spec = AllotropeFP4AttentionSpec(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.uint8)
             bf16_block_bytes = 2 * 16 * 8 * 128 * 2
-            assert spec.page_size_bytes == 8 * 2312  # 18,496 B vs 65,536 B
-            assert round(bf16_block_bytes / spec.page_size_bytes, 2) == 3.54
-            assert backend_cls.get_kv_cache_shape(100, 16, 8, 128) == (100, 18496)
+            assert spec.page_size_bytes == 8 * FP4_VLLM_BLOCK_HEAD_BYTES  # 18,560 B (145 * 16B AoSoA) vs 65,536 B
+            assert round(bf16_block_bytes / spec.page_size_bytes, 2) == 3.53
+            assert backend_cls.get_kv_cache_shape(100, 16, 8, 128) == (100, 18560)
+            # CpuGpuOffloadingHandler (vllm/v1/kv_offload/worker/cpu_gpu.py) rank-probe compatibility
+            assert backend_cls.get_kv_cache_shape(1, 16, 1, 256) == (1, FP4_VLLM_BLOCK_HEAD_BYTES)
         finally:
             uninstall_vllm_allotrope_backend()
 
