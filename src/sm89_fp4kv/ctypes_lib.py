@@ -212,5 +212,48 @@ def get_lib() -> ctypes.CDLL:
     ]
     lib.sm89_reconstruct_bitexact_sentinel_pages.restype = ci
 
+    lib.sm89_paged_decode_attention_lse_bf16.argtypes = [
+        vp, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp,
+        vp, vp, vp, vp,
+        ci, ci, ci, ci, ci, cf, ci, ci, vp,
+    ]
+    lib.sm89_paged_decode_attention_lse_bf16.restype = ci
+
+    lib.sm89_paged_chunk_prefill_fp4_bf16.argtypes = [
+        vp, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp,
+        vp, vp, vp, vp, vp,
+        ci, ci, ci, ci, ci, ci, ci, cf, ci, ci, vp,
+    ]
+    lib.sm89_paged_chunk_prefill_fp4_bf16.restype = ci
+
+    lib.sm89_vllm_paged_chunk_prefill_aosoa_bf16.argtypes = [
+        vp, cl, vp, vp, ci, vp, vp,
+        vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, cl,
+        ci, ci, ci, ci, ci, ci, ci, cf, ci, ci, vp,
+    ]
+    lib.sm89_vllm_paged_chunk_prefill_aosoa_bf16.restype = ci
+
+    lib.sm89_reconstruct_voronoi_focal_pages.argtypes = [
+        vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp,
+        ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_reconstruct_voronoi_focal_pages.restype = ci
+
+    lib.sm89_reconstruct_bitexact_focal_pages.argtypes = [
+        vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp,
+        ci, ci, ci, ci, vp,
+    ]
+    lib.sm89_reconstruct_bitexact_focal_pages.restype = ci
+
     _LIB_CACHE = lib
     return lib

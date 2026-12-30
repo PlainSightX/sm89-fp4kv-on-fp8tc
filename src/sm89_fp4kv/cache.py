@@ -12,10 +12,12 @@ import torch
 from .ctypes_lib import get_lib
 
 VPT_TIER_FP8_BIT = 1 << 30
-VPT_PHYS_MASK = (1 << 30) - 1
+VPT_FOCAL_SKIP_BIT = 1 << 29
+VPT_PHYS_MASK = (1 << 29) - 1
 
 PAGE_SIZE = 16
 HEAD_DIM = 128
+TILE_Q_COLS = 64
 FP4_PACKED_BYTES = 1024
 FP4_MSCALE_BYTES = 128
 FP4_WIRE_BYTES_PER_PAGE_HEAD = 2 * (FP4_PACKED_BYTES + FP4_MSCALE_BYTES + 4)  # 2312 B
@@ -76,6 +78,31 @@ def compute_rope_commutative_k_smoother(
     q_smooth = (gamma / med).pow(alpha).clamp(min=min_scale, max=max_scale).contiguous()
     k_smooth_inv = (1.0 / q_smooth).contiguous()
     return q_smooth, k_smooth_inv
+
+
+def extract_model_k_norm_weights(model: torch.nn.Module) -> list[torch.Tensor]:
+    """Extract per-layer `head_dim == 128` decoder `k_norm.weight` tensors from text LLMs or multimodal VLMs.
+
+    Supports both text-only `Qwen3ForCausalLM` (`model.model.layers`) and multimodal
+    `Qwen3VLForConditionalGeneration` / `Qwen3VLModel` (`model.model.language_model.layers`),
+    while safely ignoring non-cached vision-encoder ViT blocks (`head_dim != 128`).
+    """
+    inner = getattr(model, "model", model)
+    lang_model = getattr(inner, "language_model", inner)
+    layers = getattr(lang_model, "layers", None)
+    if layers is None:
+        raise ValueError(f"Could not locate decoder `.layers` on {type(model).__name__}")
+    weights: list[torch.Tensor] = []
+    for l_idx, decoder_layer in enumerate(layers):
+        attn = getattr(decoder_layer, "self_attn", None) or getattr(decoder_layer, "attn", None)
+        kn = getattr(attn, "k_norm", None) if attn is not None else None
+        w = getattr(kn, "weight", None) if kn is not None else None
+        if not isinstance(w, torch.Tensor) or w.numel() != HEAD_DIM:
+            raise ValueError(
+                f"Decoder layer {l_idx} on {type(model).__name__} lacks a {HEAD_DIM}-dim `k_norm.weight`"
+            )
+        weights.append(w.detach())
+    return weights
 
 
 @dataclass
@@ -685,6 +712,50 @@ class PagedMixedPrecisionKVLayer:
             target = one_wave_splits
         return max(1, min(max_ws_splits, max_pages_active, target))
 
+    def recommend_tile_q_splits(self, q_len: int, max_pages_active: int, max_ws_splits: int = 32) -> int:
+        gqa_ratio = max(1, self.num_q_heads // self.num_kv_heads)
+        q_per_cta = max(1, TILE_Q_COLS // gqa_ratio)
+        q_tiles = max(1, (q_len + q_per_cta - 1) // q_per_cta)
+        ctas_per_split = self.batch_size * q_tiles * self.num_kv_heads
+        ctas_per_wave = 2 * self._num_sms
+        if ctas_per_split >= ctas_per_wave:
+            if ctas_per_split >= 4 * ctas_per_wave or max_pages_active < 512:
+                return 1
+            split_cap = 8 if max_pages_active >= 4096 else 4
+            max_cand = min(split_cap, max_ws_splits, max(1, max_pages_active // 128))
+            best_s = 1
+            best_cost = math.ceil(ctas_per_split / ctas_per_wave)
+            for s in range(2, max_cand + 1):
+                cost = math.ceil((ctas_per_split * s) / ctas_per_wave) / float(s) + 0.015 * (s - 1)
+                if cost < best_cost:
+                    best_cost = cost
+                    best_s = s
+            return best_s
+        one_wave_splits = max(1, ctas_per_wave // ctas_per_split)
+        two_wave_splits = max(1, (2 * ctas_per_wave) // ctas_per_split)
+        target = two_wave_splits if max_pages_active >= 3072 else one_wave_splits
+        return max(1, min(max_ws_splits, max_pages_active, target))
+
+    def set_focal_skip_pages(self, page_indices: list[int] | torch.Tensor, batch_idx: int = 0) -> None:
+        """Tag promoted logical pages with `VPT_FOCAL_SKIP_BIT` in-place so background attention skips them."""
+        tbl = self.vpt_tables[batch_idx]
+        idxs = page_indices.tolist() if isinstance(page_indices, torch.Tensor) else list(page_indices)
+        for l_pg in idxs:
+            if 0 <= int(l_pg) < len(tbl):
+                tbl[int(l_pg)] = int(tbl[int(l_pg)]) | VPT_FOCAL_SKIP_BIT
+        self._bt_gpu_dirty = True
+
+    def clear_focal_skip_pages(self, batch_idx: int = 0) -> None:
+        """Clear `VPT_FOCAL_SKIP_BIT` across all logical pages of `batch_idx`."""
+        tbl = self.vpt_tables[batch_idx]
+        changed = False
+        for i, v in enumerate(tbl):
+            if v & VPT_FOCAL_SKIP_BIT:
+                tbl[i] = v & ~VPT_FOCAL_SKIP_BIT
+                changed = True
+        if changed:
+            self._bt_gpu_dirty = True
+
     def decode_attention(
         self,
         q_bf16: torch.Tensor,
@@ -693,8 +764,10 @@ class PagedMixedPrecisionKVLayer:
         num_splits: int | None = None,
         softmax_scale: float | None = None,
         out: torch.Tensor | None = None,
+        lse_out: torch.Tensor | None = None,
+        return_lse: bool = False,
         sync_metadata: bool = True,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Execute SM89 FP8 Tensor-Core paged decode attention for query [batch, num_q_heads, 128]."""
         if q_bf16.dtype != torch.bfloat16 or q_bf16.shape != (self.batch_size, self.num_q_heads, HEAD_DIM):
             raise ValueError(
@@ -719,10 +792,13 @@ class PagedMixedPrecisionKVLayer:
         q_c = q_bf16 if q_bf16.is_contiguous() else q_bf16.contiguous()
         if out is None:
             out = torch.empty_like(q_c)
+        if return_lse and lse_out is None:
+            lse_out = torch.empty((self.batch_size, self.num_q_heads), dtype=torch.float32, device=self.device)
         qs_ptr = ctypes.c_void_p(self.q_smooth.data_ptr()) if self.q_smooth is not None else ctypes.c_void_p(0)
+        lse_ptr = ctypes.c_void_p(lse_out.data_ptr()) if lse_out is not None else ctypes.c_void_p(0)
         stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
 
-        rc = get_lib().sm89_paged_decode_attention_bf16(
+        rc = get_lib().sm89_paged_decode_attention_lse_bf16(
             ctypes.c_void_p(q_c.data_ptr()),
             qs_ptr,
             ctypes.c_void_p(bt_gpu.data_ptr()),
@@ -740,6 +816,7 @@ class PagedMixedPrecisionKVLayer:
             ctypes.c_void_p(workspace_o.data_ptr()),
             ctypes.c_void_p(workspace_ml.data_ptr()),
             ctypes.c_void_p(out.data_ptr()),
+            lse_ptr,
             self.batch_size,
             self.num_q_heads,
             self.num_kv_heads,
@@ -751,8 +828,144 @@ class PagedMixedPrecisionKVLayer:
             stream,
         )
         if rc != 0:
-            raise RuntimeError(f"sm89_paged_decode_attention_bf16 failed with CUDA error {rc}")
+            raise RuntimeError(f"sm89_paged_decode_attention_lse_bf16 failed with CUDA error {rc}")
+        if return_lse:
+            assert lse_out is not None
+            return out, lse_out
         return out
+
+    def chunk_prefill_attention(
+        self,
+        q_bf16: torch.Tensor,
+        workspace_o: torch.Tensor | None = None,
+        workspace_ml: torch.Tensor | None = None,
+        num_splits: int | None = None,
+        causal: bool = True,
+        softmax_scale: float | None = None,
+        out: torch.Tensor | None = None,
+        lse_out: torch.Tensor | None = None,
+        return_lse: bool = False,
+        page_max_scores: torch.Tensor | None = None,
+        sync_metadata: bool = True,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Execute Phase 4 Tile-Q SM89 FP8 Tensor-Core paged chunked-prefill attention.
+
+        Accepts `q_bf16` of shape `[batch_size, q_len, num_q_heads, 128]` (or `[q_len, num_q_heads, 128]`
+        when `batch_size == 1`), reading each compressed 16-token KV page once per 16-32 query tokens.
+        """
+        squeeze_batch = False
+        if q_bf16.ndim == 3 and self.batch_size == 1:
+            q_in = q_bf16.unsqueeze(0)
+            squeeze_batch = True
+        elif q_bf16.ndim == 4:
+            q_in = q_bf16
+        else:
+            raise ValueError(f"Expected 3D or 4D BF16 query tensor, got shape {tuple(q_bf16.shape)}")
+
+        if q_in.dtype != torch.bfloat16 or q_in.shape[0] != self.batch_size or q_in.shape[2:] != (self.num_q_heads, HEAD_DIM):
+            raise ValueError(
+                f"Expected BF16 query of shape ({self.batch_size}, Q, {self.num_q_heads}, {HEAD_DIM}), "
+                f"got {q_in.dtype} {tuple(q_in.shape)}"
+            )
+        q_len = int(q_in.shape[1])
+        if sync_metadata:
+            bt_gpu, sl_gpu = self.sync_metadata_to_gpu()
+        else:
+            bt_gpu, sl_gpu = self._bt_gpu, self._seqlens_gpu
+
+        max_pages_active = max(1, max((sl + PAGE_SIZE - 1) // PAGE_SIZE for sl in self.seq_lens))
+        max_ws_splits = int(workspace_o.shape[2]) if workspace_o is not None else 32
+        if num_splits is None:
+            num_splits = self.recommend_tile_q_splits(q_len, max_pages_active, max_ws_splits=max_ws_splits)
+        else:
+            num_splits = max(1, num_splits)
+
+        if num_splits > 1:
+            req_toks = self.batch_size * q_len
+            if workspace_o is None or workspace_o.shape[0] < req_toks or workspace_o.shape[2] < num_splits:
+                workspace_o = torch.empty(
+                    (req_toks, self.num_q_heads, num_splits, HEAD_DIM), dtype=torch.float32, device=self.device
+                )
+                workspace_ml = torch.empty(
+                    (req_toks, self.num_q_heads, num_splits, 2), dtype=torch.float32, device=self.device
+                )
+            assert workspace_ml is not None
+            ws_o_ptr = ctypes.c_void_p(workspace_o.data_ptr())
+            ws_ml_ptr = ctypes.c_void_p(workspace_ml.data_ptr())
+        else:
+            ws_o_ptr = ctypes.c_void_p(0)
+            ws_ml_ptr = ctypes.c_void_p(0)
+
+        if softmax_scale is None:
+            softmax_scale = 1.0 / math.sqrt(HEAD_DIM)
+
+        q_c = q_in if q_in.is_contiguous() else q_in.contiguous()
+        if out is None:
+            out_4d = torch.empty_like(q_c)
+        else:
+            out_4d = out.unsqueeze(0) if (squeeze_batch and out.ndim == 3) else out
+
+        if return_lse and lse_out is None:
+            lse_3d = torch.empty((self.batch_size, q_len, self.num_q_heads), dtype=torch.float32, device=self.device)
+        elif lse_out is not None:
+            lse_3d = lse_out.unsqueeze(0) if (squeeze_batch and lse_out.ndim == 2) else lse_out
+        else:
+            lse_3d = None
+
+        if page_max_scores is not None:
+            if page_max_scores.dtype != torch.float32 or page_max_scores.numel() < self.batch_size * self.max_pages_per_seq:
+                raise ValueError(
+                    f"page_max_scores must be float32 of size >= ({self.batch_size}, {self.max_pages_per_seq})"
+                )
+            ps_ptr = ctypes.c_void_p(page_max_scores.data_ptr())
+        else:
+            ps_ptr = ctypes.c_void_p(0)
+
+        qs_ptr = ctypes.c_void_p(self.q_smooth.data_ptr()) if self.q_smooth is not None else ctypes.c_void_p(0)
+        lse_ptr = ctypes.c_void_p(lse_3d.data_ptr()) if lse_3d is not None else ctypes.c_void_p(0)
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+
+        rc = get_lib().sm89_paged_chunk_prefill_fp4_bf16(
+            ctypes.c_void_p(q_c.data_ptr()),
+            qs_ptr,
+            ctypes.c_void_p(bt_gpu.data_ptr()),
+            ctypes.c_void_p(sl_gpu.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_mscale.data_ptr()),
+            ctypes.c_void_p(self.v_fp4_pscale.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.k_fp8_scale.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_data.data_ptr()),
+            ctypes.c_void_p(self.v_fp8_scale.data_ptr()),
+            ws_o_ptr,
+            ws_ml_ptr,
+            ctypes.c_void_p(out_4d.data_ptr()),
+            lse_ptr,
+            ps_ptr,
+            self.batch_size,
+            q_len,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.max_pages_per_seq,
+            int(num_splits),
+            int(bool(causal)),
+            float(softmax_scale),
+            int(self.policy.apply_hadamard_k),
+            int(self.policy.apply_hadamard_v),
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"sm89_paged_chunk_prefill_fp4_bf16 failed with CUDA error {rc}")
+
+        ret_out = out_4d.squeeze(0) if squeeze_batch else out_4d
+        if return_lse:
+            assert lse_3d is not None
+            ret_lse = lse_3d.squeeze(0) if squeeze_batch else lse_3d
+            return ret_out, ret_lse
+        return ret_out
 
     def active_kv_bytes(self, batch_idx: int = 0) -> int:
         total = 0
@@ -986,6 +1199,8 @@ class AllotropeMixedPrecisionKVCache:
         self.workspace_ml = torch.empty(
             (batch_size, num_q_heads, max_splits, 2), dtype=torch.float32, device=self.device
         )
+        self._chunk_ws_o: torch.Tensor | None = None
+        self._chunk_ws_ml: torch.Tensor | None = None
 
     def reset(self) -> None:
         for layer in self.layers:
@@ -1025,7 +1240,9 @@ class AllotropeMixedPrecisionKVCache:
         num_splits: int | None = None,
         softmax_scale: float | None = None,
         out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        lse_out: torch.Tensor | None = None,
+        return_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.layers[layer_idx].decode_attention(
             q_bf16,
             workspace_o=self.workspace_o,
@@ -1033,7 +1250,66 @@ class AllotropeMixedPrecisionKVCache:
             num_splits=num_splits,
             softmax_scale=softmax_scale,
             out=out,
+            lse_out=lse_out,
+            return_lse=return_lse,
         )
+
+    def _ensure_chunk_workspace(self, req_toks: int, req_splits: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._chunk_ws_o is None
+            or self._chunk_ws_ml is None
+            or self._chunk_ws_o.shape[0] < req_toks
+            or self._chunk_ws_o.shape[2] < req_splits
+        ):
+            alloc_toks = max(128, req_toks)
+            alloc_splits = max(16, req_splits)
+            self._chunk_ws_o = torch.empty(
+                (alloc_toks, self.num_q_heads, alloc_splits, HEAD_DIM), dtype=torch.float32, device=self.device
+            )
+            self._chunk_ws_ml = torch.empty(
+                (alloc_toks, self.num_q_heads, alloc_splits, 2), dtype=torch.float32, device=self.device
+            )
+        return self._chunk_ws_o, self._chunk_ws_ml
+
+    def chunk_prefill_layer(
+        self,
+        layer_idx: int,
+        q_bf16: torch.Tensor,
+        num_splits: int | None = None,
+        causal: bool = True,
+        softmax_scale: float | None = None,
+        out: torch.Tensor | None = None,
+        lse_out: torch.Tensor | None = None,
+        return_lse: bool = False,
+        page_max_scores: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        layer = self.layers[layer_idx]
+        q_len = int(q_bf16.shape[0]) if (q_bf16.ndim == 3 and self.batch_size == 1) else int(q_bf16.shape[1])
+        max_pages_active = max(1, max((sl + PAGE_SIZE - 1) // PAGE_SIZE for sl in layer.seq_lens))
+        splits = (
+            layer.recommend_tile_q_splits(q_len, max_pages_active, max_ws_splits=32)
+            if num_splits is None
+            else max(1, num_splits)
+        )
+        ws_o, ws_ml = (None, None)
+        if splits > 1:
+            ws_o, ws_ml = self._ensure_chunk_workspace(self.batch_size * q_len, splits)
+        return layer.chunk_prefill_attention(
+            q_bf16,
+            workspace_o=ws_o,
+            workspace_ml=ws_ml,
+            num_splits=splits,
+            causal=causal,
+            softmax_scale=softmax_scale,
+            out=out,
+            lse_out=lse_out,
+            return_lse=return_lse,
+            page_max_scores=page_max_scores,
+        )
+
+    def clear_all_focal_skip_pages(self, batch_idx: int = 0) -> None:
+        for layer in self.layers:
+            layer.clear_focal_skip_pages(batch_idx=batch_idx)
 
     def capture_decode_graph(
         self,

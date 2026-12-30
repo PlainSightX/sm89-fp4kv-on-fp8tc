@@ -17,10 +17,12 @@ from sm89_fp4kv import (
     FP8_WIRE_BYTES_PER_PAGE_HEAD,
     HEAD_DIM,
     PAGE_SIZE,
+    VPT_FOCAL_SKIP_BIT,
     AllotropeMixedPrecisionKVCache,
     KVPolicyConfig,
     PagedMixedPrecisionKVLayer,
     compute_rope_commutative_k_smoother,
+    extract_model_k_norm_weights,
     install_vllm_allotrope_backend,
     uninstall_vllm_allotrope_backend,
 )
@@ -488,3 +490,194 @@ def test_pd_wire_pack_and_disjoint_unpack_is_bitwise_exact() -> None:
     q = torch.randn((1, num_q_heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
     for l_idx in range(2):
         assert torch.equal(prod.decode_layer(l_idx, q), cons.decode_layer(l_idx, q))
+
+
+def test_qwen3_vl_interleaved_3d_mrope_commutation_and_k_norm_extraction() -> None:
+    """Verify Qwen3-VL 3D interleaved M-RoPE [24, 20, 20] commutes with pair-RMS smoother to <1e-6."""
+    from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import (
+        Qwen3VLTextRotaryEmbedding,
+        apply_rotary_pos_emb,
+    )
+
+    torch.manual_seed(401)
+    cfg = Qwen3VLTextConfig(
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=HEAD_DIM,
+        rope_scaling={"rope_type": "default", "mrope_section": [24, 20, 20]},
+    )
+    rotary = Qwen3VLTextRotaryEmbedding(cfg)
+
+    k_norm_w = torch.ones(HEAD_DIM, dtype=torch.float32) * 1.6
+    k_norm_w[3] = 42.0
+    k_norm_w[29] = 19.5
+    k_norm_w[91] = 27.0
+    q_smooth, k_smooth_inv = compute_rope_commutative_k_smoother(k_norm_w)
+
+    # Arbitrary 3D (T, H, W) video/image grid position IDs: shape (3, B=1, S=17)
+    pos_3d = torch.stack(
+        [
+            torch.arange(0, 17, dtype=torch.long),
+            (torch.arange(0, 17, dtype=torch.long) * 3) % 14,
+            (torch.arange(0, 17, dtype=torch.long) * 5) % 14,
+        ],
+        dim=0,
+    ).unsqueeze(1)
+    q = torch.randn((1, 16, 17, HEAD_DIM), dtype=torch.float32)
+    k = torch.randn((1, 8, 17, HEAD_DIM), dtype=torch.float32) * k_norm_w
+    cos, sin = rotary(k.transpose(1, 2), pos_3d)
+
+    q_rot, k_rot = apply_rotary_pos_emb(q, k, cos, sin)
+    _, k_pre_smooth_rot = apply_rotary_pos_emb(q, k * k_smooth_inv, cos, sin)
+    k_post_rot_smooth = k_rot * k_smooth_inv
+    max_comm_err = (k_pre_smooth_rot - k_post_rot_smooth).abs().max().item()
+    assert max_comm_err < 1e-5, f"3D M-RoPE commutation error {max_comm_err} >= 1e-5"
+
+    # Dot product invariance across all GQA pairs and 3D positions
+    k_rep = k_rot.repeat_interleave(2, dim=1)
+    k_sm_rep = k_post_rot_smooth.repeat_interleave(2, dim=1)
+    dots_orig = (q_rot * k_rep).sum(dim=-1)
+    dots_sm = ((q_rot * q_smooth) * k_sm_rep).sum(dim=-1)
+    assert torch.allclose(dots_orig, dots_sm, rtol=1e-5, atol=1e-4)
+
+    # Verify extract_model_k_norm_weights ignores non-128D ViT blocks and extracts language_model layers
+    class _DummyViTBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attn = torch.nn.MultiheadAttention(embed_dim=1024, num_heads=16)  # head_dim = 64 != 128
+
+    class _DummyLMDecoderLayer(torch.nn.Module):
+        def __init__(self, spike: float) -> None:
+            super().__init__()
+            self.self_attn = torch.nn.Module()
+            self.self_attn.k_norm = torch.nn.RMSNorm(HEAD_DIM)
+            with torch.no_grad():
+                self.self_attn.k_norm.weight[0] = spike
+
+    dummy_vlm = torch.nn.Module()
+    dummy_vlm.model = torch.nn.Module()
+    dummy_vlm.model.visual = torch.nn.ModuleList([_DummyViTBlock(), _DummyViTBlock()])
+    dummy_vlm.model.language_model = torch.nn.Module()
+    dummy_vlm.model.language_model.layers = torch.nn.ModuleList([_DummyLMDecoderLayer(11.0), _DummyLMDecoderLayer(23.0)])
+
+    extracted = extract_model_k_norm_weights(dummy_vlm)
+    assert len(extracted) == 2
+    assert float(extracted[0][0].item()) == 11.0
+    assert float(extracted[1][0].item()) == 23.0
+
+
+@requires_sm89
+def test_phase4_tile_q_chunk_prefill_focal_skip_and_vllm_vit_isolation() -> None:
+    """Verify Python Tile-Q chunk_prefill_layer, VPT_FOCAL_SKIP_BIT + Two-Term LSE, and vLLM ViT isolation."""
+    torch.manual_seed(404)
+    num_q_heads = 16
+    num_kv_heads = 8
+    ctx_len = 256
+    q_len = 65  # Spans 3 Tile-Q tiles (32 + 32 + 1)
+    total_len = ctx_len + q_len
+    scale = 1.0 / math.sqrt(HEAD_DIM)
+
+    k_norm_w = torch.ones(HEAD_DIM) * 1.5
+    k_norm_w[3] = 20.0
+    cache = AllotropeMixedPrecisionKVCache(
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        num_q_heads=num_q_heads,
+        policy="dovetail_sm89",
+        max_seq_len=512,
+        k_norm_weights=[k_norm_w],
+        shuffle_pages=True,
+    )
+
+    # Structured multi-cluster keys + Qwen3-style 20x channel-3 outlier + planted focal needle on page 5 (tokens 80..83)
+    t_grid = torch.arange(total_len, device="cuda", dtype=torch.float32).unsqueeze(1)
+    d_grid = torch.arange(HEAD_DIM, device="cuda", dtype=torch.float32).unsqueeze(0)
+    base_signal = 0.6 * torch.cos(0.3 * (t_grid // 8) + 0.11 * d_grid).unsqueeze(1)
+    k = ((0.55 * torch.randn((total_len, num_kv_heads, HEAD_DIM), dtype=torch.float32, device="cuda") + base_signal) * k_norm_w.cuda()).bfloat16()
+    v = (0.55 * torch.randn((total_len, num_kv_heads, HEAD_DIM), dtype=torch.float32, device="cuda") + base_signal).bfloat16()
+    q_grid = torch.arange(q_len, device="cuda", dtype=torch.float32).unsqueeze(1)
+    q = (0.55 * torch.randn((q_len, num_q_heads, HEAD_DIM), dtype=torch.float32, device="cuda") + 0.6 * torch.cos(0.3 * (q_grid % 32) + 0.11 * d_grid).unsqueeze(1)).bfloat16()
+    k[80:84] = (q[0, ::2].unsqueeze(0).float() * 2.5 * k_norm_w.cuda()).to(torch.bfloat16)
+
+    cache.append_layer_kv(0, k, v)
+    page_scores = torch.full((1, cache.layers[0].max_pages_per_seq), -float("inf"), dtype=torch.float32, device="cuda")
+    out_tileq, lse_tileq = cache.chunk_prefill_layer(
+        0, q, causal=True, return_lse=True, page_max_scores=page_scores
+    )
+    assert torch.isfinite(out_tileq).all()
+    assert torch.isfinite(lse_tileq).all()
+    assert int(page_scores[0, : (total_len + 15) // 16].argmax().item()) == 5
+
+    # Last causal token (qi = q_len - 1) sees all `total_len` KV tokens and matches `decode_layer` (>0.9995,
+    # differing only in cooperative page-level V*vms E4M3 pre-scaling vs decode_layer's per-group P*vms E4M3 rounding)
+    out_dec_last = cache.decode_layer(0, q[-1:].contiguous())
+    cos_vs_decode = F.cosine_similarity(out_tileq[-1:].float().flatten(), out_dec_last.float().flatten(), dim=0).item()
+    assert cos_vs_decode > 0.9995, f"Expected Tile-Q last token to match decode_layer (>0.9995), got {cos_vs_decode}"
+
+    # Exact causal BF16 reference
+    ref_list = []
+    for qi in range(q_len):
+        clen = ctx_len + qi + 1
+        rq = F.scaled_dot_product_attention(
+            q[qi : qi + 1].permute(1, 0, 2).unsqueeze(0),
+            k[:clen].permute(1, 0, 2).unsqueeze(0),
+            v[:clen].permute(1, 0, 2).unsqueeze(0),
+            scale=scale,
+            enable_gqa=True,
+        ).squeeze(0).permute(1, 0, 2)
+        ref_list.append(rq)
+    ref_out = torch.cat(ref_list, dim=0)
+    cos_pure = F.cosine_similarity(out_tileq.float().flatten(), ref_out.float().flatten(), dim=0).item()
+    assert cos_pure > 0.992, f"Expected Tile-Q cosine > 0.992, got {cos_pure}"
+
+    # Promote focal page 5 via VPT_FOCAL_SKIP_BIT and merge via Two-Term LSE
+    cache.layers[0].set_focal_skip_pages([5], batch_idx=0)
+    assert (cache.layers[0].vpt_tables[0][5] & VPT_FOCAL_SKIP_BIT) != 0
+    out_bg, lse_bg = cache.chunk_prefill_layer(0, q, causal=True, return_lse=True)
+
+    # Exact BF16 attention on promoted page 5 (tokens 80..95, all < ctx_len=256 so unmasked for continuation chunk)
+    qf = q.float().permute(1, 0, 2)  # [Hq, Q, D]
+    kf = k[80:96].float().permute(1, 0, 2).repeat_interleave(2, dim=0)  # [Hq, 16, D]
+    vf = v[80:96].float().permute(1, 0, 2).repeat_interleave(2, dim=0)
+    scores_fc = torch.matmul(qf, kf.transpose(-1, -2)) * scale  # [Hq, Q, 16]
+    lse_fc = torch.logsumexp(scores_fc, dim=-1).transpose(0, 1)  # [Q, Hq]
+    probs_fc = torch.softmax(scores_fc, dim=-1)
+    out_fc = torch.matmul(probs_fc, vf).permute(1, 0, 2)  # [Q, Hq, D]
+
+    m = torch.maximum(lse_bg, lse_fc).unsqueeze(-1)
+    w_bg = torch.exp(lse_bg.unsqueeze(-1) - m)
+    w_fc = torch.exp(lse_fc.unsqueeze(-1) - m)
+    merged = ((out_bg.float() * w_bg + out_fc * w_fc) / (w_bg + w_fc)).to(torch.bfloat16)
+    cos_merged = F.cosine_similarity(merged.float().flatten(), ref_out.float().flatten(), dim=0).item()
+    assert cos_merged > cos_pure and cos_merged > 0.995
+
+    cache.clear_all_focal_skip_pages(batch_idx=0)
+    assert (cache.layers[0].vpt_tables[0][5] & VPT_FOCAL_SKIP_BIT) == 0
+
+    if _has_vllm():
+        import os
+        import vllm.attention.selector as vllm_selector
+        import vllm.model_executor.models.vision as vllm_vision
+        from vllm.attention.backends.abstract import AttentionType
+        from vllm.attention.backends.registry import AttentionBackendEnum
+
+        prev_env = os.environ.get("VLLM_ATTENTION_BACKEND")
+        os.environ["VLLM_ATTENTION_BACKEND"] = "CUSTOM"
+        backend_cls = install_vllm_allotrope_backend(policy="dovetail_sm89", force_inprocess_v1=False)
+        try:
+            # 128D decoder layers get AllotropeSM89AttentionBackend (CUSTOM)
+            dec_b = vllm_selector.get_attn_backend(128, torch.bfloat16, "auto", 16, attn_type=AttentionType.DECODER)
+            assert dec_b is backend_cls
+            # 64D / 72D non-128D ViT encoder layers cleanly bypass CUSTOM without ValueError or RuntimeError!
+            vit_b = vllm_selector.get_attn_backend(64, torch.bfloat16, None, 16, attn_type=AttentionType.ENCODER_ONLY)
+            assert vit_b is not backend_cls
+            vit_enum = vllm_vision.get_vit_attn_backend(head_size=72, dtype=torch.bfloat16)
+            assert vit_enum != AttentionBackendEnum.CUSTOM
+        finally:
+            uninstall_vllm_allotrope_backend()
+            if prev_env is None:
+                os.environ.pop("VLLM_ATTENTION_BACKEND", None)
+            else:
+                os.environ["VLLM_ATTENTION_BACKEND"] = prev_env

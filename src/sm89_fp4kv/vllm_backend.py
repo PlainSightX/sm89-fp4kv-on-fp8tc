@@ -33,6 +33,7 @@ from .cache import (
     HEAD_DIM,
     KVPolicyConfig,
     PAGE_SIZE,
+    TILE_Q_COLS,
     PolicyName,
     compute_rope_commutative_k_smoother,
 )
@@ -44,6 +45,9 @@ if TYPE_CHECKING:
 _ACTIVE_POLICY: KVPolicyConfig = KVPolicyConfig.from_name("dovetail_sm89")
 _NUM_FP8_RINGS: int = 32  # 32 concurrent request rings * 4 pages (1 Sink + 3 Recent) = 128 FP8 pages/layer (~4.1 MiB/layer)
 _ORIG_GET_KV_CACHE_SPEC: Any = None
+_ORIG_SELECTOR_GET_ATTN_BACKEND: Any = None
+_ORIG_LAYER_GET_ATTN_BACKEND: Any = None
+_ORIG_GET_VIT_ATTN_BACKEND: Any = None
 _INSTALLED: bool = False
 
 
@@ -200,6 +204,7 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
         slot_mapping: torch.Tensor
         paged_num_tokens: int
         paged_num_reqs: int
+        paged_max_q: int
         is_paged_pure_decode: bool
         fresh_tok_start: int
         fresh_cu_seqlens: torch.Tensor | None
@@ -242,6 +247,28 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             target = two_wave if max_pages >= 3072 else one_wave
             return max(1, min(32, max_pages, target))
 
+        def _choose_tile_q_splits(self, active_q_tiles: int, max_seq_len: int) -> int:
+            ctas_per_split = max(1, active_q_tiles * self.num_heads_kv)
+            ctas_per_wave = 2 * self.num_sms
+            max_pages = max(1, (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE)
+            if ctas_per_split >= ctas_per_wave:
+                if ctas_per_split >= 4 * ctas_per_wave or max_pages < 512:
+                    return 1
+                split_cap = 8 if max_pages >= 4096 else 4
+                max_cand = min(split_cap, 32, max(1, max_pages // 128))
+                best_s = 1
+                best_cost = math.ceil(ctas_per_split / ctas_per_wave)
+                for s in range(2, max_cand + 1):
+                    cost = math.ceil((ctas_per_split * s) / ctas_per_wave) / float(s) + 0.015 * (s - 1)
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_s = s
+                return best_s
+            one_wave = max(1, ctas_per_wave // ctas_per_split)
+            two_wave = max(1, (2 * ctas_per_wave) // ctas_per_split)
+            target = two_wave if max_pages >= 3072 else one_wave
+            return max(1, min(32, max_pages, target))
+
         def build_for_cudagraph_capture(
             self, common_attn_metadata: CommonAttentionMetadata
         ) -> AllotropeSM89Metadata:
@@ -267,9 +294,16 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             max_q = cam.max_query_len
             max_s = cam.max_seq_len
             is_pure_decode = (max_q == 1) and (num_actual == num_reqs)
+            gqa_ratio = max(1, self.num_heads_q // self.num_heads_kv)
+            q_per_cta = max(1, TILE_Q_COLS // gqa_ratio)
 
             if for_cg or is_pure_decode or flash_attn_varlen_func is None or num_reqs <= 0:
-                num_splits = self._choose_splits(num_actual, max_s, for_cg=for_cg)
+                paged_max_q = 1 if (for_cg or is_pure_decode) else max_q
+                if not for_cg and paged_max_q >= 4 and num_reqs > 0:
+                    est_tiles = max(num_reqs, (num_actual + q_per_cta - 1) // q_per_cta)
+                    num_splits = self._choose_tile_q_splits(est_tiles, max_s)
+                else:
+                    num_splits = self._choose_splits(num_actual, max_s, for_cg=for_cg)
                 return AllotropeSM89Metadata(
                     num_actual_tokens=num_actual,
                     num_reqs=num_reqs,
@@ -281,6 +315,7 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                     slot_mapping=cam.slot_mapping,
                     paged_num_tokens=num_actual,
                     paged_num_reqs=num_reqs,
+                    paged_max_q=paged_max_q,
                     is_paged_pure_decode=is_pure_decode,
                     fresh_tok_start=num_actual,
                     fresh_cu_seqlens=None,
@@ -300,9 +335,16 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             paged_num_tokens = int(qsl_cpu[k].item())
             is_paged_pure_decode = (paged_num_tokens == paged_num_reqs)
             if paged_num_reqs > 0:
+                q_lens_paged = qsl_cpu[1 : paged_num_reqs + 1] - qsl_cpu[0:paged_num_reqs]
+                paged_max_q = int(q_lens_paged.max().item())
                 paged_max_s = int(cam.seq_lens_cpu[:paged_num_reqs].max().item())
-                num_splits = self._choose_splits(paged_num_tokens, paged_max_s, for_cg=False)
+                if paged_max_q >= 4:
+                    active_tiles = int(((q_lens_paged + q_per_cta - 1) // q_per_cta).sum().item())
+                    num_splits = self._choose_tile_q_splits(active_tiles, paged_max_s)
+                else:
+                    num_splits = self._choose_splits(paged_num_tokens, paged_max_s, for_cg=False)
             else:
+                paged_max_q = 0
                 num_splits = 1
 
             if k < num_reqs:
@@ -331,6 +373,7 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
                 slot_mapping=cam.slot_mapping,
                 paged_num_tokens=paged_num_tokens,
                 paged_num_reqs=paged_num_reqs,
+                paged_max_q=paged_max_q,
                 is_paged_pure_decode=is_paged_pure_decode,
                 fresh_tok_start=fresh_tok_start,
                 fresh_cu_seqlens=fresh_cu_seqlens,
@@ -463,14 +506,16 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             if not self.policy.use_k_smooth or self.q_smooth is not None:
                 return
             for ref in gc.get_referrers(layer):
-                if isinstance(ref, dict) and ref.get("attn") is layer and "k_norm" in ref:
+                if not isinstance(ref, dict):
+                    continue
+                if (ref.get("attn") is layer or ref.get("self_attn") is layer) and "k_norm" in ref:
                     kn_mod = ref["k_norm"]
                     w = getattr(kn_mod, "weight", None)
                     if isinstance(w, torch.Tensor) and w.numel() == HEAD_DIM:
                         qs, ksi = compute_rope_commutative_k_smoother(w, alpha=self.policy.smooth_alpha)
                         self.q_smooth = qs.to(device=device, dtype=torch.float32).contiguous()
                         self.k_smooth_inv = ksi.to(device=device, dtype=torch.float32).contiguous()
-                    break
+                        break
 
         def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
             dev = torch.device("cuda", torch.cuda.current_device())
@@ -567,49 +612,95 @@ def _build_vllm_classes() -> tuple[type, type, type, type]:
             if num_actual <= 0:
                 return output
 
-            # 2a. Full-K32 4-Warp SM89 FP8 Tensor-Core Paged Attention on 2,320B Block-Local AoSoA slabs
+            # 2a. Full-K32 4-Warp SM89 FP8 Tensor-Core Paged Attention on 2,320B Block-Local AoSoA slabs:
+            #     - Pure decode / tiny chunks (Q < 4): CUDAGraph-friendly Split-K decode kernel
+            #     - Continuation prefill chunks (num_computed_tokens > 0, Q >= 4, e.g. 512-tok streaming video frames):
+            #       Phase 4 Tile-Q kernel packing 64 (query_tok, gqa_head) columns/CTA (16x-32x GDDR6 KV read reduction!)
             paged_toks = attn_metadata.paged_num_tokens
             if paged_toks > 0:
-                ws_o, ws_ml = _SharedSplitKWorkspace.ensure(
-                    query.device, paged_toks, self.num_heads, max_splits=attn_metadata.num_splits
-                )
-                qsl_ptr = (
-                    ctypes.c_void_p(0)
-                    if attn_metadata.is_paged_pure_decode
-                    else ctypes.c_void_p(attn_metadata.query_start_loc.data_ptr())
-                )
-                rc = lib.sm89_vllm_paged_attention_aosoa_bf16(
-                    ctypes.c_void_p(query.data_ptr()),
-                    int(query.stride(0)),
-                    qs_ptr,
-                    ctypes.c_void_p(attn_metadata.block_table.data_ptr()),
-                    bt_stride,
-                    ctypes.c_void_p(attn_metadata.seq_lens.data_ptr()),
-                    qsl_ptr,
-                    kv_aosoa_ptr,
-                    k8_d_ptr,
-                    k8_s_ptr,
-                    v8_d_ptr,
-                    v8_s_ptr,
-                    owner_ptr,
-                    cookie_ptr,
-                    ctypes.c_void_p(ws_o.data_ptr()),
-                    ctypes.c_void_p(ws_ml.data_ptr()),
-                    ctypes.c_void_p(output.data_ptr()),
-                    int(output.stride(0)),
-                    int(paged_toks),
-                    int(attn_metadata.paged_num_reqs),
-                    int(self.num_heads),
-                    int(self.num_kv_heads),
-                    int(attn_metadata.num_splits),
-                    int(self.num_fp8_rings),
-                    float(self.scale),
-                    int(self.policy.apply_hadamard_k),
-                    int(self.policy.apply_hadamard_v),
-                    stream,
-                )
-                if rc != 0:
-                    raise RuntimeError(f"sm89_vllm_paged_attention_aosoa_bf16 failed with CUDA error {rc}")
+                use_tile_q = (not attn_metadata.is_paged_pure_decode) and (attn_metadata.paged_max_q >= 4)
+                if use_tile_q and attn_metadata.num_splits == 1:
+                    ws_o_ptr = ctypes.c_void_p(0)
+                    ws_ml_ptr = ctypes.c_void_p(0)
+                else:
+                    ws_o, ws_ml = _SharedSplitKWorkspace.ensure(
+                        query.device, paged_toks, self.num_heads, max_splits=attn_metadata.num_splits
+                    )
+                    ws_o_ptr = ctypes.c_void_p(ws_o.data_ptr())
+                    ws_ml_ptr = ctypes.c_void_p(ws_ml.data_ptr())
+
+                if use_tile_q:
+                    rc = lib.sm89_vllm_paged_chunk_prefill_aosoa_bf16(
+                        ctypes.c_void_p(query.data_ptr()),
+                        int(query.stride(0)),
+                        qs_ptr,
+                        ctypes.c_void_p(attn_metadata.block_table.data_ptr()),
+                        bt_stride,
+                        ctypes.c_void_p(attn_metadata.seq_lens.data_ptr()),
+                        ctypes.c_void_p(attn_metadata.query_start_loc.data_ptr()),
+                        kv_aosoa_ptr,
+                        k8_d_ptr,
+                        k8_s_ptr,
+                        v8_d_ptr,
+                        v8_s_ptr,
+                        owner_ptr,
+                        cookie_ptr,
+                        ws_o_ptr,
+                        ws_ml_ptr,
+                        ctypes.c_void_p(output.data_ptr()),
+                        int(output.stride(0)),
+                        int(paged_toks),
+                        int(attn_metadata.paged_num_reqs),
+                        int(attn_metadata.paged_max_q),
+                        int(self.num_heads),
+                        int(self.num_kv_heads),
+                        int(attn_metadata.num_splits),
+                        int(self.num_fp8_rings),
+                        float(self.scale),
+                        int(self.policy.apply_hadamard_k),
+                        int(self.policy.apply_hadamard_v),
+                        stream,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"sm89_vllm_paged_chunk_prefill_aosoa_bf16 failed with CUDA error {rc}")
+                else:
+                    qsl_ptr = (
+                        ctypes.c_void_p(0)
+                        if attn_metadata.is_paged_pure_decode
+                        else ctypes.c_void_p(attn_metadata.query_start_loc.data_ptr())
+                    )
+                    rc = lib.sm89_vllm_paged_attention_aosoa_bf16(
+                        ctypes.c_void_p(query.data_ptr()),
+                        int(query.stride(0)),
+                        qs_ptr,
+                        ctypes.c_void_p(attn_metadata.block_table.data_ptr()),
+                        bt_stride,
+                        ctypes.c_void_p(attn_metadata.seq_lens.data_ptr()),
+                        qsl_ptr,
+                        kv_aosoa_ptr,
+                        k8_d_ptr,
+                        k8_s_ptr,
+                        v8_d_ptr,
+                        v8_s_ptr,
+                        owner_ptr,
+                        cookie_ptr,
+                        ws_o_ptr,
+                        ws_ml_ptr,
+                        ctypes.c_void_p(output.data_ptr()),
+                        int(output.stride(0)),
+                        int(paged_toks),
+                        int(attn_metadata.paged_num_reqs),
+                        int(self.num_heads),
+                        int(self.num_kv_heads),
+                        int(attn_metadata.num_splits),
+                        int(self.num_fp8_rings),
+                        float(self.scale),
+                        int(self.policy.apply_hadamard_k),
+                        int(self.policy.apply_hadamard_v),
+                        stream,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"sm89_vllm_paged_attention_aosoa_bf16 failed with CUDA error {rc}")
 
             # 2b. Uncached fresh-prefill tail [k..num_reqs) via FlashAttention-2 varlen BF16 Tensor Cores
             if attn_metadata.fresh_cu_seqlens is not None and flash_attn_varlen_func is not None:
@@ -670,7 +761,8 @@ def install_vllm_allotrope_backend(
     sets `VLLM_ENABLE_V1_MULTIPROCESSING=0` so spawned EngineCore workers inherit the
     in-memory registration cleanly without modifying the Python virtual environment.
     """
-    global _ACTIVE_POLICY, _NUM_FP8_RINGS, _ORIG_GET_KV_CACHE_SPEC, _INSTALLED
+    global _ACTIVE_POLICY, _NUM_FP8_RINGS, _ORIG_GET_KV_CACHE_SPEC
+    global _ORIG_SELECTOR_GET_ATTN_BACKEND, _ORIG_LAYER_GET_ATTN_BACKEND, _ORIG_GET_VIT_ATTN_BACKEND, _INSTALLED
     if num_fp8_rings > 0 and (num_fp8_rings & (num_fp8_rings - 1)) != 0:
         raise ValueError(f"num_fp8_rings must be 0 or a power of 2, got {num_fp8_rings}")
 
@@ -680,9 +772,17 @@ def install_vllm_allotrope_backend(
     if force_inprocess_v1:
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
+    import vllm.attention.layer as vllm_attn_layer
+    import vllm.attention.selector as vllm_selector
+    from vllm.attention.backends.abstract import AttentionType
     from vllm.attention.backends.registry import AttentionBackendEnum, register_backend
     from vllm.attention.layer import Attention
-    from vllm.attention.selector import _cached_get_attn_backend, global_force_attn_backend
+    from vllm.attention.selector import (
+        _cached_get_attn_backend,
+        get_global_forced_attn_backend,
+        global_force_attn_backend,
+    )
+    from vllm.platforms import current_platform
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, spec_manager_map
 
     spec_cls, _, backend_cls, _ = get_vllm_backend_classes()
@@ -697,9 +797,16 @@ def install_vllm_allotrope_backend(
 
     if not _INSTALLED:
         _ORIG_GET_KV_CACHE_SPEC = Attention.get_kv_cache_spec
+        _ORIG_SELECTOR_GET_ATTN_BACKEND = vllm_selector.get_attn_backend
+        _ORIG_LAYER_GET_ATTN_BACKEND = getattr(vllm_attn_layer, "get_attn_backend", None)
 
         def _patched_get_kv_cache_spec(self: Attention, vllm_config: "VllmConfig") -> Any:
-            if self.attn_backend is backend_cls and self.sliding_window is None:
+            if (
+                self.attn_backend is backend_cls
+                and self.sliding_window is None
+                and self.head_size == HEAD_DIM
+                and getattr(self, "attn_type", AttentionType.DECODER) == AttentionType.DECODER
+            ):
                 return spec_cls(
                     block_size=vllm_config.cache_config.block_size,
                     num_kv_heads=self.num_kv_heads,
@@ -708,7 +815,102 @@ def install_vllm_allotrope_backend(
                 )
             return _ORIG_GET_KV_CACHE_SPEC(self, vllm_config)
 
+        def _multimodal_safe_get_attn_backend(
+            head_size: int,
+            dtype: torch.dtype,
+            kv_cache_dtype: str | None,
+            block_size: int | None,
+            use_mla: bool = False,
+            has_sink: bool = False,
+            use_sparse: bool = False,
+            attn_type: str | None = None,
+        ) -> Any:
+            eff_type = AttentionType.DECODER if attn_type is None else attn_type
+            is_supported_decoder = (
+                head_size == HEAD_DIM
+                and dtype == torch.bfloat16
+                and (block_size is None or block_size == PAGE_SIZE)
+                and not use_mla
+                and not has_sink
+                and not use_sparse
+                and eff_type == AttentionType.DECODER
+            )
+            if is_supported_decoder:
+                return _ORIG_SELECTOR_GET_ATTN_BACKEND(
+                    head_size,
+                    dtype,
+                    kv_cache_dtype,
+                    block_size,
+                    use_mla=use_mla,
+                    has_sink=has_sink,
+                    use_sparse=use_sparse,
+                    attn_type=attn_type,
+                )
+            # Non-128D or non-cached encoder/ViT attention layer: bypass CUSTOM override cleanly
+            prev_forced = get_global_forced_attn_backend()
+            prev_env = os.environ.get("VLLM_ATTENTION_BACKEND")
+            try:
+                if prev_forced == AttentionBackendEnum.CUSTOM:
+                    global_force_attn_backend(None)
+                if prev_env == "CUSTOM":
+                    os.environ.pop("VLLM_ATTENTION_BACKEND", None)
+                return _ORIG_SELECTOR_GET_ATTN_BACKEND(
+                    head_size,
+                    dtype,
+                    kv_cache_dtype,
+                    block_size,
+                    use_mla=use_mla,
+                    has_sink=has_sink,
+                    use_sparse=use_sparse,
+                    attn_type=attn_type,
+                )
+            finally:
+                if prev_env == "CUSTOM":
+                    os.environ["VLLM_ATTENTION_BACKEND"] = prev_env
+                if prev_forced == AttentionBackendEnum.CUSTOM:
+                    global_force_attn_backend(AttentionBackendEnum.CUSTOM)
+
         Attention.get_kv_cache_spec = _patched_get_kv_cache_spec  # type: ignore[method-assign]
+        vllm_selector.get_attn_backend = _multimodal_safe_get_attn_backend  # type: ignore[assignment]
+        if _ORIG_LAYER_GET_ATTN_BACKEND is not None:
+            vllm_attn_layer.get_attn_backend = _multimodal_safe_get_attn_backend  # type: ignore[assignment]
+
+        try:
+            import sys
+            import vllm.model_executor.models.vision as vllm_vision
+
+            _ORIG_GET_VIT_ATTN_BACKEND = vllm_vision.get_vit_attn_backend
+
+            def _safe_get_vit_attn_backend(
+                head_size: int,
+                dtype: torch.dtype,
+                *,
+                attn_backend_override: AttentionBackendEnum | None = None,
+            ) -> AttentionBackendEnum:
+                if attn_backend_override == AttentionBackendEnum.CUSTOM:
+                    attn_backend_override = None
+                res = _ORIG_GET_VIT_ATTN_BACKEND(
+                    head_size=head_size,
+                    dtype=dtype,
+                    attn_backend_override=attn_backend_override,
+                )
+                if res == AttentionBackendEnum.CUSTOM:
+                    return current_platform.get_vit_attn_backend(head_size, dtype)
+                return res
+
+            vllm_vision.get_vit_attn_backend = _safe_get_vit_attn_backend  # type: ignore[assignment]
+            vllm_attn_layer.get_vit_attn_backend = _safe_get_vit_attn_backend  # type: ignore[attr-defined]
+            for mod_name in (
+                "vllm.model_executor.models.qwen3_vl",
+                "vllm.model_executor.models.qwen2_5_vl",
+                "vllm.model_executor.models.qwen2_vl",
+            ):
+                mod = sys.modules.get(mod_name)
+                if mod is not None and hasattr(mod, "get_vit_attn_backend"):
+                    setattr(mod, "get_vit_attn_backend", _safe_get_vit_attn_backend)
+        except Exception:
+            _ORIG_GET_VIT_ATTN_BACKEND = None
+
         _INSTALLED = True
 
     return backend_cls
@@ -716,7 +918,11 @@ def install_vllm_allotrope_backend(
 
 def uninstall_vllm_allotrope_backend() -> None:
     """Restore vLLM V1's default automatic attention backend selection and KVCacheSpec."""
-    global _ORIG_GET_KV_CACHE_SPEC, _INSTALLED
+    global _ORIG_GET_KV_CACHE_SPEC, _ORIG_SELECTOR_GET_ATTN_BACKEND
+    global _ORIG_LAYER_GET_ATTN_BACKEND, _ORIG_GET_VIT_ATTN_BACKEND, _INSTALLED
+    import sys
+    import vllm.attention.layer as vllm_attn_layer
+    import vllm.attention.selector as vllm_selector
     from vllm.attention.backends.registry import AttentionBackendEnum
     from vllm.attention.layer import Attention
     from vllm.attention.selector import _cached_get_attn_backend, global_force_attn_backend
@@ -728,9 +934,33 @@ def uninstall_vllm_allotrope_backend() -> None:
     if _VLLM_CLASSES is not None:
         spec_manager_map.pop(_VLLM_CLASSES[0], None)
 
-    if _INSTALLED and _ORIG_GET_KV_CACHE_SPEC is not None:
-        Attention.get_kv_cache_spec = _ORIG_GET_KV_CACHE_SPEC  # type: ignore[method-assign]
-        _ORIG_GET_KV_CACHE_SPEC = None
+    if _INSTALLED:
+        if _ORIG_GET_KV_CACHE_SPEC is not None:
+            Attention.get_kv_cache_spec = _ORIG_GET_KV_CACHE_SPEC  # type: ignore[method-assign]
+            _ORIG_GET_KV_CACHE_SPEC = None
+        if _ORIG_SELECTOR_GET_ATTN_BACKEND is not None:
+            vllm_selector.get_attn_backend = _ORIG_SELECTOR_GET_ATTN_BACKEND  # type: ignore[assignment]
+            _ORIG_SELECTOR_GET_ATTN_BACKEND = None
+        if _ORIG_LAYER_GET_ATTN_BACKEND is not None:
+            vllm_attn_layer.get_attn_backend = _ORIG_LAYER_GET_ATTN_BACKEND  # type: ignore[assignment]
+            _ORIG_LAYER_GET_ATTN_BACKEND = None
+        if _ORIG_GET_VIT_ATTN_BACKEND is not None:
+            try:
+                import vllm.model_executor.models.vision as vllm_vision
+
+                vllm_vision.get_vit_attn_backend = _ORIG_GET_VIT_ATTN_BACKEND  # type: ignore[assignment]
+                vllm_attn_layer.get_vit_attn_backend = _ORIG_GET_VIT_ATTN_BACKEND  # type: ignore[attr-defined]
+                for mod_name in (
+                    "vllm.model_executor.models.qwen3_vl",
+                    "vllm.model_executor.models.qwen2_5_vl",
+                    "vllm.model_executor.models.qwen2_vl",
+                ):
+                    mod = sys.modules.get(mod_name)
+                    if mod is not None and hasattr(mod, "get_vit_attn_backend"):
+                        setattr(mod, "get_vit_attn_backend", _ORIG_GET_VIT_ATTN_BACKEND)
+            except Exception:
+                pass
+            _ORIG_GET_VIT_ATTN_BACKEND = None
         _INSTALLED = False
 
 

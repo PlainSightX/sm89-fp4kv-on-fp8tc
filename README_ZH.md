@@ -4,7 +4,7 @@
 
 当前主力推理显卡如 L20、L40S、RTX 4090/4080（`Ada SM89`）以及 H20/H100（`Hopper SM90`）配备原生 FP8 Tensor Core，但没有 Blackwell 架构的硬件 FP4 Tensor Core。本仓库在这些显卡上实现 **Allotrope-SM89**：一套 4-bit（`E2M1`）混合精度分页 KV 缓存引擎与可插拔 `vLLM V1`（`0.11+`）`AttentionBackend`。算子通过单周期寄存器字节置换与免除法微尺度比值查找表，将 4-bit KV 页直接喂入 `100% K=32` 满载的 `SM89` FP8 Tensor Core 指令计算，把单页 KV 显存从 BF16 的 `65,536 B/块` 压至 `18,496 B/块`（缩小 `3.54` 倍，比 FP8 缩小 `1.83` 倍），并在 `RTX 4080 Laptop 12 GiB` 上跑出 `350.3 GB/s` 物理 GDDR6 读取带宽（等效 BF16 带宽 `1,240.7 GB/s`）。
 
-底层结合了 2026 年 12 月的推理与 KV 卸载设计——[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) 的离群通道平滑 `FP4 -> FP8` 计算路径、[Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) 的无填充双精度独立页池及在线降级、[SealKV (`arXiv:2612.02036`)](https://arxiv.org/abs/2612.02036) 的封页不可变量化，以及同期 [PanoSpec (`arXiv:2612.42594`)](https://arxiv.org/abs/2612.42594) 以显存量化草稿 KV 作为跨 PCIe 校验先验边信息的思路——在此基础上完成了 4-Warp `cp.async` 双缓冲满载 `K=32` 重构、零竞态按页聚合 KV 写入核、`batch >= 1` 28 层 `torch.cuda.CUDAGraph` 全图捕获、`16 B` 对齐 `2,320 B/页头`（含防 ABA 纪元 Cookie）`vLLM V1` AoSoA 块接入，以及 **Phase 2–3 双模封页主机残差位平面（`8.00 bpe` 定长 Voronoi 与 `9.82 bpe` 零索引 Warp Ballot 100% 逐位无损 BF16）与单张 `12 GiB` 显卡 `128K` 长上下文解锁**。
+底层结合了 2026 年 12 月的推理与 KV 卸载设计——[Dovetail (`arXiv:2612.04377`)](https://arxiv.org/abs/2612.04377) 的离群通道平滑 `FP4 -> FP8` 计算路径、[Allotrope (`arXiv:2612.14202`)](https://arxiv.org/abs/2612.14202) 的无填充双精度独立页池及在线降级、[SealKV (`arXiv:2612.02036`)](https://arxiv.org/abs/2612.02036) 的封页不可变量化，以及同期 [PanoSpec (`arXiv:2612.42594`)](https://arxiv.org/abs/2612.42594) 以显存量化草稿 KV 作为跨 PCIe 校验先验边信息的思路——在此基础上完成了 4-Warp `cp.async` 双缓冲满载 `K=32` 重构、零竞态按页聚合 KV 写入核、`batch >= 1` 28 层 `torch.cuda.CUDAGraph` 全图捕获、`16 B` 对齐 `2,320 B/页头`（含防 ABA 纪元 Cookie）`vLLM V1` AoSoA 块接入、**Phase 2–3 双模封页主机残差位平面（`8.00 bpe` 定长 Voronoi 与 `9.82 bpe` 零索引 Warp Ballot 100% 逐位无损 BF16）**，以及 **Phase 4 多模态流式视频 VLM（`Qwen3-VL-2B`）扩展：`Tile-Q`（单 CTA `64` 查询头列）分块 Prefill 核（`10.55x–12.53x` 注意力核提速）与双遍逐层焦点残差按需召回，在单张 `12 GiB` 显卡上完整装下 `128K`（`256` 帧）视觉流**。
 
 ![RTX 4080 SM89 28 层分页解码延迟与满载 K=32 Tensor Core 等效带宽曲线](assets/sm89_decode_scaling.svg)
 
@@ -155,26 +155,69 @@ Phase 2 校验时仍需跨 PCIe 流式重传 `16.0 bits/elem` 完整 BF16 KV，�
   - **工况 A — `FP4 常驻免驱逐`（目标甜点区）**：工具等待期将 `4.52 bpe`（`1.01 GiB`）压缩草稿页保留在显存（同显存可驻留并发暂停会话数是 BF16 的 `3.53x`）。工具返回 `256` tok 短后缀时，**FP4 换入为 `0.00 bpe`**，仅流式拉取 `1` 遍残差（`8.00 / 9.80 bpe`）完成精确后缀 Prefill，实测唤醒首字延迟 **`196.4–204.3 ms`**（较重算快 `24.5x–25.5x`），随后以 `29.7 ms/tok` 无损解码。
   - **工况 B — `FP4 冷驱逐全换出`（适用边界警示）**：若在工具等待期把显存 `4.52 bpe` FP4 页也换出至主机，唤醒无损 Prefill 新后缀时须先换回 `4.52 bpe` FP4（`86.2–87.0 ms`）**再**流式拉一遍 `8.00 / 9.80 bpe` 残差，首轮冷唤醒跨 PCIe 总传输达 **`12.52–14.33 bpe`**（`282.2–287.1 ms`）。在 `80 GiB` 大显存服务器上（单个会话完整 BF16 原本即可装入 HBM），直接采用独立无损压缩换入（如 [LoomKV](https://arxiv.org/abs/2611.32954) `11.34 bpe`）冷唤醒字节更少且后续解码全在 HBM 内闭环；因此本方案严格定位于**单卡超显存长上下文（`12–24 GiB` `SM89` 跑 `64K–128K`）**与**工况 A（FP4 常驻扩容并发槽位）**。
 
+### 8. Phase 4：多模态流式视频 VLM（`Qwen3-VL-2B`）、`Tile-Q` 分块 Prefill 与双遍逐层焦点残差召回（`32K`–`128K`）
+
+近期流式视频与长上下文多模态 KV 工作涵盖固定预算驱逐（[InfiniPot-V (`arXiv:2506.15745`)](https://arxiv.org/abs/2506.15745)、[StreamMem (`arXiv:2508.15717`)](https://arxiv.org/abs/2508.15717)）、卸载至主机仅召回 Top-$k$ BF16 帧并丢弃未命中背景的按需检索（[ReKV (`arXiv:2503.00540`)](https://arxiv.org/abs/2503.00540)、[ShadowKV (`arXiv:2410.21465`)](https://arxiv.org/abs/2410.21465)），以及 2026 年 12 月多模态 VLM KV 方案——[BatonKV (`arXiv:2612.39449`)](https://arxiv.org/abs/2612.39449) 在显存 GQA KV 头组间面向未知多轮提问分配全视野（Full-FOV）视觉 token 与均匀空间锚点、[Event-ReHead (`arXiv:2612.38729`)](https://arxiv.org/abs/2612.38729) 基于事件骨架记忆的事件感知检索头召回、[CASK (`arXiv:2612.31482`)](https://arxiv.org/abs/2612.31482) 基于覆盖度感知替代选择的视频 KV 压缩，配合 [LoomKV (`arXiv:2611.32954`)](https://arxiv.org/abs/2611.32954) 与 [PanoSpec (`arXiv:2612.42594`)](https://arxiv.org/abs/2612.42594)。Phase 4（`src/sm89_fp4kv/multimodal.py`、`vllm_backend.py` 与 `csrc/sm89_fp4kv_kernels.cu`）针对 `Qwen/Qwen3-VL-2B-Instruct`（`28` 层、`16` Q / `8` KV 头、`head_dim = 128`、三维交织 M-RoPE `[24, 20, 20]`）在 `12 GiB` `Ada SM89` 单卡上的两处实际瓶颈给出闭环实现：
+
+1. **三维交织 M-RoPE 平滑对易与 `vLLM V1` 视觉编码器隔离**：`Qwen3-VL` 在 `[T, H, W]` 三轴交织频率上仍采用半切分 `(d, d+64)` 平面旋转对（`d in 0..63`），因此 `compute_rope_commutative_k_smoother` 在全部三维坐标上严格代数对易（FP64 最大相对误差 `8.19e-16`，FP32 `1.01e-6`），零校准压制 `Qwen3VLTextAttention.k_norm` 的极端离群通道（第 10 层 `max/min` 达 `5.00e6` 倍）。`vllm_backend.py` 将 `CUSTOM` 后端严格隔离在 `head_dim == 128` 的语言解码层，使 `head_dim == 64` 的 ViT 视觉块自动回落至原生 FlashAttention/SDPA。
+2. **`Tile-Q` `SM89` `FP4 -> PRMT -> FP8-TC` 分块续接 Prefill 核（`sm89_paged_chunk_prefill_fp4_bf16` 及 `vLLM` `2,320 B` AoSoA 变体）**：消除 Phase 1–3 单查询 `M_q = 1` Split-K 在流式入帧时的带宽浪费（每入一帧 `512` token 需把历史 KV 页重复读 `512` 遍且仅占满 `N=8` Tensor Core 的 `25%` 列）。`Tile-Q` 在单 CTA 4 个 Warp 中拼合 `64` 个 `(query_tok, gqa_head)` 列（`32` 个查询 token × `2` GQA 头），配合 3 级 `cp.async` 环形流水（`kv_stages[3]`，`46,000 B` 静态共享内存，`206` 寄存器，`0` 溢出）与 128 线程协同一次解包 `K`、预缩放 `V`（使 $PV$ 每 32 个 KV token 仅需量化 `1` 次 `P` 而非 `8` 次），将物理 GDDR6 KV 页读取量严格削减 **`32.0x`**，使续接 Prefill 从显存带宽受限跨入 Tensor Core / SFU 计算受限区间。
+3. **双遍逐层查询路由焦点残差召回（`FocalResidualStreamingVLM`）**：显存内以 `4.52 bpe` 保留 `100%` 完整视频时间线，主机锁页内存封存 `8.00 bpe` Voronoi 残差。用户提问（`Q` token）到达时，**第 1 遍**由 `Tile-Q` 扫过 4-bit 缓存并顺带归约每页注意力得分（`page_max_score_out`），单次合并 UVA 核（`sm89_reconstruct_voronoi_focal_pages`）按**逐层独立 `Top-6.25%` 页表**（`[28, K_focal]`，单轮仅 `0.50 bpe`）拉取残差重构进当轮 GPU BF16 焦点环，同时在各层 VPT 原地打上 `kVptFocalSkipBit = (1u << 29)`；**第 2 遍 Prefill 与后续全部 `CUDAGraph` 解码步**通过 FP32 两项 LSE 精确合并 `93.75%` 4-bit 背景（`lse_out`）与 `6.25%` BF16 焦点环（误差 `<= 1` BF16 ULP，**解码期 `0.00 bpe/tok` 零 PCIe 流量**）。
+
+#### 8a. 流式视频帧连续入库吞吐（每帧 `896×576` = `512` Tok）与 `12 GiB` 显存越界边界（`0.92` 上限 = `11.03 GiB`）
+
+| 上下文（`896×576` 视频帧，每帧 `504` 视觉 + `8` 帧头 tok） | `显存内精确 BF16`（`16.00 bpe`, SDPA） | `显存内公平 FP8`（`8.25 bpe`, `Tile-Q`） | `Allotrope-SM89` `M_q=1` Split-K（`4.52 bpe`） | `Allotrope-SM89` `Tile-Q`（`4.52 bpe`, `32x` 减读） | `Tile-Q` 较 `M_q=1` 提速与公平 `FP8` 真实交叉边界 |
+|---|---:|---:|---:|---:|---|
+| **`32,768`**（`64` 帧） | `79.67 ms` 注意力<br>(`7.492 GiB` 峰值) | `102.02 ms` 注意力<br>(`5.916 GiB` 峰值) | `1,323.09 ms` 注意力<br>`1,415.39 ms` 整帧 (`0.71 FPS`) | **`125.43 ms`** 注意力 (`4.34 TB/s` eq)<br>**`217.73 ms`** 整帧 (**`4.59 FPS`**, `5.085 GiB`) | 注意力 **`10.55x`** / 整帧 **`6.50x`** (`2,351.6 tok/s`)；`32K` 下公平 `FP8` 可装入且纯核快 `1.23x`（`4.52 bpe` 省 `0.83 GiB`） |
+| **`65,536`**（`128` 帧） | `183.70 ms` 注意力<br>(`10.992 GiB` 贴顶) | `231.85 ms` 注意力<br>(`7.674 GiB` 峰值) | `3,297.79 ms` 注意力<br>`3,382.65 ms` 整帧 (`0.30 FPS`) | **`263.28 ms`** 注意力 (`4.13 TB/s` eq)<br>**`348.14 ms`** 整帧 (**`2.87 FPS`**, `6.073 GiB`) | 注意力 **`12.53x`** / 整帧 **`9.72x`** (`1,470.7 tok/s`)；`BF16` 达上限 `99.6%`，公平 `FP8` 最高装至 `96K` (`9.524 GiB`) |
+| **`131,072`**（`256` 帧） | **OOM**<br>(仅 KV 需 `14.00 GiB`) | **OOM**<br>(`7.219 GiB` KV + `3.986 GiB` 权重) | `6,616.40 ms` 注意力<br>`6,699.50 ms` 整帧 (`0.15 FPS`) | **`530.52 ms`** 注意力 (`4.10 TB/s` eq)<br>**`613.62 ms`** 整帧 (**`1.63 FPS`**, `8.049 GiB`) | 注意力 **`12.47x`** / 整帧 **`10.92x`** (`834.4 tok/s`)；**`11.03 GiB` 红线下唯一单卡驻留方案** |
+
+#### 8b. `32K`（`64` 帧）真实 `Qwen3-VL-2B-Instruct` 六臂视觉细粒度针检索与全局时间线评测
+
+在 64 帧 `896×576` 运维监控面板视频流（`32,768` token）上，对照评测 `20` 道细粒度视觉 OCR 针检索（`8` 道 12 位 `XXXX-YYYY-ZZZZ` 十六进制摘要、`6` 道端口/PID、`6` 道密集表格单元）与 `12` 道跨帧全局时间线问答（告警计数、主备区域切换顺序、状态跳变帧号；原始逐题输出见 [`results/sm89_phase4_multimodal.json`](results/sm89_phase4_multimodal.json)）：
+
+| 对照臂（`32,768` 视觉流，`Qwen3-VL-2B-Instruct`） | GPU KV + 焦点环 | 主机锁页 / 每轮 H2D 流量 | 视觉细粒度针（`20` 题精确 / `12` 位十六进制字符率） | 全局时间线（`12` 题） | 教师强制针值 NLL / 相对 BF16 平均 KL |
+|---|---:|---:|---:|---:|---:|
+| **1. 显存内精确 BF16**（`16.00 bpe` 上界；`128K` OOM） | `3,584.0 MiB` | `0 MiB` / `0 MiB` | **`13/20` (`65.0%`)** / `90.62%` | **`4/12` (`33.3%`)** | `0.2650` / `0.0000` |
+| **2. 显存内公平 FP8-E4M3**（`8.25 bpe` 未平滑；`128K` OOM） | `1,848.0 MiB` | `0 MiB` / `0 MiB` | `10/20` (`50.0%`) / `81.25%` | `3/12` (`25.0%`) | `0.2635` / `0.0207` |
+| **3. `InfiniPot-V` 定额驱逐**（`TaR+VaN` 保留 `12.5% = 4,096` tok） | `448.0 MiB` | `0 MiB` / `0 MiB` | `0/20` (`0.0%`) / `29.17%` | `2/12` (`16.7%`) | `2.0213` / `1.7239` |
+| **4. `ReKV` 式仅召回 Top-6.25% 主机 BF16**（丢弃 `93.75%` 背景） | `231.0 MiB` | `3,584.0 MiB` / `224.0 MiB` (`1.00 bpe`) | `5/20` (`25.0%`) / `30.21%` | `2/12` (`16.7%`) | `1.5429` / `1.2710` |
+| **5. 纯显存 Allotrope-SM89**（`4.52 bpe`，`0` PCIe，解锁 `128K`） | `1,013.1 MiB` | `0 MiB` / `0 MiB` | `9/20` (`45.0%`) / `75.00%`（流式 `80.21%`）* | `2/12` (`16.7%`) | `0.4110` / `0.0870` |
+| **6a. 双遍焦点残差 — 全局并集**（`Top-6.25%`，单轮 `0.50 bpe`） | `1,237.1 MiB` | `1,788.5 MiB` / `112.0 MiB`（解码 `0`） | **`11/20` (`55.0%`)** / `83.33%` | `2/12` (`16.7%`) | `0.3125` / `0.0487` |
+| **6b. 双遍焦点残差 — 逐层独立均值**（`[28, 128]`，单轮 `0.50 bpe`） | `1,237.1 MiB` | `1,788.5 MiB` / `112.0 MiB`（解码 `0`） | **`11/20` (`55.0%`)** / **`84.38%`** | `2/12` (`16.7%`) | **`0.3108`** / `0.0339` |
+| **6c. 双遍焦点残差 — 逐层 Max-Q/H**（`[28, 128]`，单轮 `0.50 bpe`） | `1,237.1 MiB` | `1,788.5 MiB` / `112.0 MiB`（解码 `0`） | **`11/20` (`55.0%`)** / `83.33%` | `2/12` (`16.7%`) | `0.3132` / **`0.0257`** |
+
+- **为何盲驱逐（`InfiniPot-V`）与去背景纯召回（`ReKV`）双双退化，以及逐层路由的真实增益**：提问前丢弃 `87.5%` 视觉 token 会直接抹掉事后才被问到的面板字符（`0/20`）；而 `ReKV` 虽召回了 `2,048` 个精确 BF16 token，却因缺失 `93.75%` 历史背景帧头与注意力锚点导致分布偏移（`5/20`，`KL = 1.2710`）。显存保留 `100%` `4.52 bpe` 全局时间线并按需拉取 `Top-6.25%` Voronoi 残差后，细粒度针恢复至 **`11/20` (`55.0%`)**（追回相对 BF16 `68.6%` 的 NLL 缺口，且因三维 M-RoPE 平滑消除了第 10 层 `k_norm` 离群量化误差，反超未平滑公平 FP8 的 `10/20`）。在 28 层注意力质量召回上，**逐层独立 `[28, 128]` 侦察**捕获了真值 BF16 Top 页 **`99.42%`**（均值）/ **`87.73%`**（Max-Q/H）的注意力质量（页集重合率 `92.29%`，目标帧覆盖率 `51.13%–68.16%`），显著高于全层共享并集路由的 `90.63%` / `77.23%`（重合率 `66.00%`，目标帧覆盖率 `14.11%–40.54%`），将 KL 散度进一步压低 **`1.43x–1.89x`**（`0.0487 -> 0.0257`）。*（如实披露帧间 4-bit 流式累积消融：若历史入帧阶段本身也经由 4-bit `Tile-Q` 递推建库，纯 4-bit 仍为 `9/20`（十六进制字符率 `80.21%`），全局并集为 `11/20`（`KL = 0.0681`），逐层路由在离散贪心命中上为 `10/20` 但 NLL `0.3215` 与 KL `0.0579` 仍更优。）*
+
+#### 8c. 如实计入双遍首字延迟（2-Pass TTFT）与 64-Token 单轮问答 Amdahl 拆解（`Q = 64` 提问 + `64` 生成）
+
+按查询路由的焦点残差召回在首字阶段**并非零代价**：真实 TTFT 必须完整支付**第 1 遍 `Tile-Q` 4-bit 侦察 + 合并 UVA 焦点拉取（`0.50 bpe`）+ 第 2 遍两项 LSE Prefill**；其收益来自将该次 `0.50 bpe` 拉取锁定在当轮 GPU BF16 焦点环内，使后续 64 步解码以 **`0.00 bpe/tok` 全图 `CUDAGraph`** 运行（`FocalResidualStreamingVLM.answer_query_2pass(..., use_cudagraph=True)`，在 `32K`、`64K`、`128K` 下与 Eager 逐 token 贪心输出 `64/64` 100% 一致）：
+
+| 上下文（每层晋升焦点页数） | 诚实双遍 TTFT 拆解（`Pass 1 + UVA 拉取 + Pass 2`） | 零 PCIe `CUDAGraph` 解码（`两项合并` vs. `纯 4-bit`） | **Rung 0**：全量 `8.00 bpe` Voronoi 投机扫盘 ($\mathbb{E}[\tau]=10$) | **Rung 1**：+ `Top-6.25%` 空间焦点过滤 | **Rung 2 (Phase 4)**：+ 当轮常驻焦点环 `CUDAGraph`（解码 `0.00 bpe/tok`） | 峰值显存 / 主机锁页 |
+|---|---:|---:|---:|---:|---:|---:|
+| **`32,768`**（`128` 页 = `2,048` tok） | **`109.11 ms`**<br>(`44.11 + 26.45 + 38.55 ms`) | **`15.82 ms/tok`**<br>(纯 4-bit `15.21 ms` / Eager `38.51 ms`) | `3,834.60 ms`<br>(`13,056.1 MiB` H2D) | `1,492.09 ms` (**`2.57x`**)<br>(`817.6 MiB` H2D) | **`1,105.69 ms`**（边际 **`1.35x`** / 累计 **`3.47x`**）<br>(`112.0 MiB` H2D = **流量省 `116.6x`**) | `5.266 GiB` /<br>`1.747 GiB` |
+| **`65,536`**（`256` 页 = `4,096` tok） | **`178.44 ms`**<br>(`73.06 + 48.88 + 56.51 ms`) | **`19.82 ms/tok`**<br>(纯 4-bit `19.28 ms` / Eager `36.19 ms`) | `6,768.13 ms`<br>(`26,137.7 MiB` H2D) | `2,075.97 ms` (**`3.26x`**)<br>(`1,635.2 MiB` H2D) | **`1,427.37 ms`**（边际 **`1.45x`** / 累计 **`4.74x`**）<br>(`224.0 MiB` H2D = **流量省 `116.7x`**) | `6.481 GiB` /<br>`3.497 GiB` |
+| **`131,072`**（`512` 页 = `8,192` tok） | **`286.65 ms`**<br>(`112.16 + 83.88 + 90.60 ms`) | **`26.14 ms/tok`**<br>(纯 4-bit `24.54 ms` / Eager `35.29 ms`) | `10,390.45 ms`<br>(`52,300.9 MiB` H2D) | `2,956.73 ms` (**`3.51x`**)<br>(`3,270.4 MiB` H2D) | **`1,933.46 ms`**（边际 **`1.53x`** / 累计 **`5.37x`**）<br>(`448.0 MiB` H2D = **流量省 `116.7x`**) | `8.910 GiB` /<br>`6.997 GiB` |
+
 ---
 
 ## 核心实现与边界说明
 
 1. **100% `K=32` 满载 4-Warp `cp.async` Tensor Core 解码核（`csrc/sm89_fp4kv_kernels.cu`）**：单 CTA 4 个 Warp（`128` 线程）通过 `cp.async.cg.shared.global` `16 B` 向量化双缓冲预取（`K` 预取与上一步 `PV` 重叠、`V` 预取与当前步 `QK^T + Softmax` 重叠）；$QK^T$ 借助单周期 `__byte_perm`（`PRMT`）与 384 项免除法微尺度比值查找表（`kExactRatioE2m1Lut[384]`）一次拼合相邻两个 16 通道微组填满 `m16n8k32`，$PV$ 一次拼合两页 32 token 并采用单遍 `cvt.rn.satfinite.e4m3x2.f32` 双路硬件量化。
 2. **零竞态按页聚合写入与非连续步幅 `reshape_and_cache`（`csrc/sm89_fp4kv_kernels.cu`）**：`write_kv_pages_grouped_kernel` 与 `vllm_reshape_and_cache_kernel` 按去重后的 `(物理页, kv_head)` 划分 4-Warp 协同归约页尺度 `pscale`，彻底消除跨 CTA 并发写同一尾页的数据竞态，自动清理未写槽位的 `0xFF`（`NaN`）脏显存，并在新写入 token 放大页最大值时原地重缩放已有半字节；原生支持 `vLLM` 融合 `QKV` 切分后的非连续步幅张量，零 `.contiguous()` 拷贝。
-3. **当前阶段边界（Phase 1 vs. Phase 2/3）**：
-   - **`2K` 超短序列相对公平 FP8 的交叉点**：`batch = 1, 2,048` 长度下 CUDAGraph 解码比 BF16 快 `2.05x`，但因 `65 MiB` 尚未打满显存带宽，比公平满载 FP8（`0.496 ms`）慢 `0.025 ms`（`0.95x`）；从 `4,096` 起反超 FP8（`1.09x -> 1.71x`）。
-   - **Prefill 尾声融合与大块 Chunked-Prefill**：`vLLM V1` 后端对未缓存新请求（含混合批末尾的新请求）走 `flash_attn_varlen_func` 并实时量化落盘；已缓存请求的续接分块目前复用单查询 Split-K 核，尚未专门编写 `tile_Q = 64` 的分块 Prefill 融合核。
-   - **长序列硬件排雷与适用边界**：在 `64K` `CUDAGraph` 实测中排查并修复了 `SM89` PTX `rcp.approx.ftz.f32` 对 Softmax 尾部次正规数（`< 1.175e-38f`）刷零返 `+Inf`、与同块 `0.0f` 相乘经 `__NV_SATFINITE` 转为 `0x7F (E4M3 NaN)` 污染 `mma.sync` 累加器的边界问题（`kFp8ScaleSafeMin = 1e-35f` + 第 9 项 CUDA 回归单测）。当前所有指标均基于单张 `Ada SM89`（`RTX 4080 Laptop 12 GiB`）与稠密 GQA `Qwen3-1.7B`（`head_dim = 128`）；`8B–70B` 更大模型逃逸率验证、`Hopper SM90`（`WGMMA`/`TMA` + PCIe Gen5）与 MLA/CSA2 稀疏架构适配，以及 NVMe 直通、L2 内容哈希去重与多机 RDMA 传输留作后续演进。
+3. **当前阶段边界（Phase 1–4）**：
+   - **`2K` 超短序列与 `<= 96K` 公平 FP8 交叉边界**：`batch = 1, 2,048` 单步解码下 CUDAGraph 比 BF16 快 `2.05x`，但因 `65 MiB` 未打满显存带宽，比公平满载 FP8（`0.496 ms`）慢 `0.025 ms`（`0.95x`），`4,096` 起在单步解码上全面反超 FP8（`1.09x -> 1.71x`）。在 `512`-tok `Tile-Q` 续接 Prefill（`Qwen3-VL-2B`）中，`32x` 减读使算子进入计算受限区：公平显存 FP8 在 `<= 96K`（`9.524 GiB`）可装入时纯注意力核比 `4.52 bpe` `Tile-Q` 快 `1.14x–1.23x`（`32K`: `102.0 vs. 125.4 ms`），至 `128K` 则触发 OOM。
+   - **新请求 Prefill 尾声融合 vs. `Tile-Q` 续接分块**：`vLLM V1` 后端对未缓存新请求走 `flash_attn_varlen_func` 并由 `sm89_vllm_reshape_and_cache_aosoa_bf16` 实时量化落盘；对已缓存续接分块（`num_computed_tokens > 0, Q >= 4`，如流式视频 `512`-tok 新帧）自动路由至 `sm89_vllm_paged_chunk_prefill_aosoa_bf16`（`Tile-Q`）。将 $H_{32}$ + `E2M1` 量化直接融合进新请求 FlashAttention Prefill 寄存器尾声留作后续工作。
+   - **长序列硬件排雷与适用边界**：在 `64K` `CUDAGraph` 实测中排查并修复了 `SM89` PTX `rcp.approx.ftz.f32` 对 Softmax 尾部次正规数（`< 1.175e-38f`）刷零返 `+Inf`、与同块 `0.0f` 相乘经 `__NV_SATFINITE` 转为 `0x7F (E4M3 NaN)` 污染 `mma.sync` 累加器的边界问题（`kFp8ScaleSafeMin = 1e-35f` + 第 9 项 CUDA 回归单测）。当前所有指标均基于单张 `Ada SM89`（`RTX 4080 Laptop 12 GiB`）与稠密 GQA `Qwen3-1.7B` 及多模态 `Qwen3-VL-2B-Instruct`（`head_dim = 128`）；`8B–72B` 更大模型逃逸率与跨帧全局事件计数验证、`Hopper SM90`（`WGMMA`/`TMA` + PCIe Gen5）与 MLA/CSA2 稀疏架构适配，以及 NVMe 直通、L2 内容哈希去重与多机 RDMA 传输留作后续演进。
 
 ---
 
 ## 快速复现
 
 ```bash
-# 1. 编译 SM89 动态库并运行 9/9 C++/CUDA 单测（含 PRMT 穷举 + 0xFF 脏显存尾页竞态 + 2320B AoSoA 纪元 Cookie + 双模残差编解码 + rcp.ftz 次正规 NaN 回归测试）
+# 1. 编译 SM89 动态库并运行 10/10 C++/CUDA 单测（含 PRMT 穷举 + 0xFF 脏显存尾页竞态 + 2320B AoSoA 纪元 Cookie + 双模残差编解码 + rcp.ftz 次正规 NaN 回归 + Phase 4 Tile-Q 与两项 LSE 单测）
 make all test ARCH=sm_89
 
-# 2. 运行 17/17 Python / CUDAGraph / vLLM V1 / Phase 2-3 跨层契约单测与公开树零隐私扫描
+# 2. 运行 24/24 Python / CUDAGraph / vLLM V1 / Phase 2-3 跨层 / Phase 4 多模态契约单测与公开树零隐私扫描
 pip install -e ".[dev]"
 pytest -q
 python3 tools/check_public_tree.py
@@ -183,4 +226,4 @@ python3 tools/check_public_tree.py
 sm89-fp4kv-bench --fresh --model /path/to/Qwen3-1.7B --output results/sm89_rtx4080_qwen3_17b.json
 ```
 
-脱敏实测原始数据位于 [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json)、[`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json) 与 [`results/sm89_phase3_residual_spec.json`](results/sm89_phase3_residual_spec.json)，采用 [MIT](LICENSE) 协议开源。
+脱敏实测原始数据位于 [`results/sm89_rtx4080_qwen3_17b.json`](results/sm89_rtx4080_qwen3_17b.json)、[`results/sm89_phase2_cross_tier.json`](results/sm89_phase2_cross_tier.json)、[`results/sm89_phase3_residual_spec.json`](results/sm89_phase3_residual_spec.json) 与 [`results/sm89_phase4_multimodal.json`](results/sm89_phase4_multimodal.json)，采用 [MIT](LICENSE) 协议开源。

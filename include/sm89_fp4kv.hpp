@@ -8,11 +8,13 @@
 
 namespace sm89_fp4kv {
 
-// Virtual Page Table (VPT) tag bit (Allotrope-style separate format slab pools):
+// Virtual Page Table (VPT) tag bits (Allotrope-style separate format slab pools + Phase 4 Two-Term LSE skip):
 // Bit 30 = 0 -> TIER_FP4_E2M1 physical page index in FP4 slab pool
 // Bit 30 = 1 -> TIER_FP8_E4M3 physical page index in FP8 slab pool
-constexpr uint32_t kVptTierFp8Bit = (1u << 30);
-constexpr uint32_t kVptPhysMask   = (1u << 30) - 1u;
+// Bit 29 = 1 -> Promoted focal page (skipped in 4-bit background attention for exact Two-Term LSE merge)
+constexpr uint32_t kVptTierFp8Bit   = (1u << 30);
+constexpr uint32_t kVptFocalSkipBit = (1u << 29);
+constexpr uint32_t kVptPhysMask     = (1u << 29) - 1u;
 
 constexpr int kPageSize     = 16;   // 16 tokens per KV page (matches m16n8k32 M=16)
 constexpr int kHeadDim      = 128;  // 8 micro-groups of 16 channels (4 K=32 pairs)
@@ -424,6 +426,150 @@ int sm89_reconstruct_bitexact_sentinel_pages(
     void* k_bf16_out,                 // [num_pages * 16, num_kv_heads, 128] __nv_bfloat16
     void* v_bf16_out,                 // [num_pages * 16, num_kv_heads, 128] __nv_bfloat16
     int num_pages,
+    int num_kv_heads,
+    int apply_hadamard_k,
+    int apply_hadamard_v,
+    cudaStream_t stream);
+
+// Phase 4: Paged Decode Attention with optional natural-log LSE output (`lse_out` [batch_size, num_q_heads])
+// and `kVptFocalSkipBit` masking for CUDAGraph-capturable Two-Term LSE focal residual decoding.
+int sm89_paged_decode_attention_lse_bf16(
+    const void* q_bf16,               // [batch_size, num_q_heads, 128] __nv_bfloat16
+    const float* q_smooth,            // optional [128] float
+    const uint32_t* block_table_vpt,  // [batch_size, max_pages_per_seq] VPT tagged page IDs
+    const int32_t* seq_lens,          // [batch_size]
+    const void* k_fp4_data,
+    const void* k_fp4_mscale,
+    const float* k_fp4_pscale,
+    const void* v_fp4_data,
+    const void* v_fp4_mscale,
+    const float* v_fp4_pscale,
+    const void* k_fp8_data,
+    const float* k_fp8_scale,
+    const void* v_fp8_data,
+    const float* v_fp8_scale,
+    float* workspace_partial_o,       // [batch_size, num_q_heads, max_splits, 128] float
+    float* workspace_partial_ml,      // [batch_size, num_q_heads, max_splits, 2]   float
+    void* out_bf16,                   // [batch_size, num_q_heads, 128] __nv_bfloat16
+    float* lse_out,                   // optional [batch_size, num_q_heads] float natural-log LSE (or nullptr)
+    int batch_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int max_pages_per_seq,
+    int num_splits,
+    float softmax_scale,
+    int apply_hadamard_k,
+    int apply_hadamard_v,
+    cudaStream_t stream);
+
+// Phase 4: Ada SM89 Tile-Q Full-N8 Full-K32 4-Warp cp.async FP4->PRMT->FP8-TC Paged Chunked-Prefill Kernel:
+// Packs 64 (query_token, gqa_head) columns per CTA (32 query tokens x 2 GQA heads = 8 full N=8 MMA tiles on Qwen3/Qwen3-VL,
+// with arbitrary gqa_ratio in [1..64] and arbitrary tail Q), streaming each compressed 16-token KV page ONCE per 16-32 query tokens.
+// Supports exact causal continuation masking, kVptFocalSkipBit, optional Two-Term LSE `lse_out`, and zero-extra-pass `page_max_score_out`.
+int sm89_paged_chunk_prefill_fp4_bf16(
+    const void* q_bf16,               // [batch_size, q_len, num_q_heads, 128] __nv_bfloat16
+    const float* q_smooth,            // optional [128] float
+    const uint32_t* block_table_vpt,  // [batch_size, max_pages_per_seq] VPT entries
+    const int32_t* seq_lens,          // [batch_size] total KV length (including q_len when causal==1)
+    const void* k_fp4_data,
+    const void* k_fp4_mscale,
+    const float* k_fp4_pscale,
+    const void* v_fp4_data,
+    const void* v_fp4_mscale,
+    const float* v_fp4_pscale,
+    const void* k_fp8_data,
+    const float* k_fp8_scale,
+    const void* v_fp8_data,
+    const float* v_fp8_scale,
+    float* workspace_partial_o,       // optional [batch_size * q_len, num_q_heads, num_splits, 128] (used when num_splits > 1)
+    float* workspace_partial_ml,      // optional [batch_size * q_len, num_q_heads, num_splits, 2]   (used when num_splits > 1)
+    void* out_bf16,                   // [batch_size, q_len, num_q_heads, 128] __nv_bfloat16
+    float* lse_out,                   // optional [batch_size, q_len, num_q_heads] float natural-log LSE (or nullptr)
+    float* page_max_score_out,        // optional [batch_size, max_pages_per_seq] float pre-initialized to -INFINITY (or nullptr)
+    int batch_size,
+    int q_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int max_pages_per_seq,
+    int num_splits,
+    int causal,                       // 1 => causal continuation [seq_len - q_len .. seq_len - 1]; 0 => unmasked prefix [0 .. seq_len - 1]
+    float softmax_scale,
+    int apply_hadamard_k,
+    int apply_hadamard_v,
+    cudaStream_t stream);
+
+// Phase 4: vLLM V1 Ragged Strided 2,320B Block-Local AoSoA Tile-Q Paged Chunked-Prefill Kernel:
+// Accelerates vLLM V1 continuation prefill chunks (num_computed_tokens > 0, Q >= 4, e.g. 512-tok streaming video frames)
+// with 16x-32x GDDR6 KV read reduction while honoring strided Q/Out views and Epoch-Cookie FP8 Sink/Recent-48 rings.
+int sm89_vllm_paged_chunk_prefill_aosoa_bf16(
+    const void* q_bf16,
+    int64_t q_tok_stride,
+    const float* q_smooth,
+    const int32_t* block_table,
+    int block_table_stride,
+    const int32_t* seq_lens,
+    const int32_t* query_start_loc,   // [num_reqs + 1]
+    const void* kv_cache_aosoa,       // [num_blocks, num_kv_heads * 2320] uint8_t
+    const void* k_fp8_data,
+    const float* k_fp8_scale,
+    const void* v_fp8_data,
+    const float* v_fp8_scale,
+    const int32_t* fp8_ring_owner,    // [num_fp8_rings * 4 * num_kv_heads] or nullptr
+    const uint32_t* fp8_ring_cookie,  // [num_fp8_rings * 4 * num_kv_heads] or nullptr
+    float* workspace_partial_o,       // optional [num_query_tokens, num_q_heads, num_splits, 128]
+    float* workspace_partial_ml,      // optional [num_query_tokens, num_q_heads, num_splits, 2]
+    void* out_bf16,
+    int64_t out_tok_stride,
+    int num_query_tokens,
+    int num_reqs,
+    int max_query_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int num_splits,
+    int num_fp8_rings,
+    float softmax_scale,
+    int apply_hadamard_k,
+    int apply_hadamard_v,
+    cudaStream_t stream);
+
+// Phase 4 (GO-FULL): Single-launch coalesced UVA pinned-host -> GPU BF16 focal residual gather & reconstruction.
+// Eliminates 14,336-call cudaMemcpyAsync driver storms by streaming only the Top-K focal pages directly from
+// UVA-mapped host-pinned `voronoi_8bpe` (or device) slabs and fusing FP4 base read + inverse H_32 + smoother in 1 launch/layer.
+int sm89_reconstruct_voronoi_focal_pages(
+    const uint32_t* focal_fp4_phys_pages,  // [num_focal_pages] GPU physical FP4 page IDs
+    const int32_t* focal_residual_slots,   // [num_focal_pages] page index in residual_u8_pool
+    const void* k_fp4_data,
+    const void* k_fp4_mscale,
+    const float* k_fp4_pscale,
+    const void* v_fp4_data,
+    const void* v_fp4_mscale,
+    const float* v_fp4_pscale,
+    const uint8_t* residual_u8_pool,       // [max_body_pages, num_kv_heads, 4096] UVA host-pinned or GPU uint8_t
+    const float* q_smooth,                 // optional [128] float
+    void* k_bf16_out,                      // [num_focal_pages * 16, num_kv_heads, 128] __nv_bfloat16
+    void* v_bf16_out,                      // [num_focal_pages * 16, num_kv_heads, 128] __nv_bfloat16
+    int num_focal_pages,
+    int num_kv_heads,
+    int apply_hadamard_k,
+    int apply_hadamard_v,
+    cudaStream_t stream);
+
+int sm89_reconstruct_bitexact_focal_pages(
+    const uint32_t* focal_fp4_phys_pages,  // [num_focal_pages] GPU physical FP4 page IDs
+    const int32_t* focal_residual_slots,   // [num_focal_pages] page index in stream_i8_pool
+    const void* k_fp4_data,
+    const void* k_fp4_mscale,
+    const float* k_fp4_pscale,
+    const void* v_fp4_data,
+    const void* v_fp4_mscale,
+    const float* v_fp4_pscale,
+    const int8_t* stream_i8_pool,          // [max_body_pages, num_kv_heads, 4096] UVA host-pinned or GPU int8_t
+    const uint16_t* escape_u16_pool,       // [total_escapes] UVA host-pinned or GPU uint16_t
+    const int32_t* ph_esc_offsets_pool,    // [max_body_pages * num_kv_heads + 1] UVA host-pinned or GPU int32_t
+    const float* q_smooth,                 // optional [128] float
+    void* k_bf16_out,                      // [num_focal_pages * 16, num_kv_heads, 128] __nv_bfloat16
+    void* v_bf16_out,                      // [num_focal_pages * 16, num_kv_heads, 128] __nv_bfloat16
+    int num_focal_pages,
     int num_kv_heads,
     int apply_hadamard_k,
     int apply_hadamard_v,
